@@ -56,7 +56,15 @@ def parse_args(argv=None):
     p.add_argument("--tasks", required=True,
                    help="comma separated suite:index pairs, one simulator process is started per pair")
     p.add_argument("--base_policy", required=True, help="path to the pretrained policy directory")
-    p.add_argument("--checkpoint", required=True, help="path to one checkpoint file, not a directory")
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--checkpoint", help="path to one checkpoint file, not a directory")
+    # The pretrained policy has no checkpoint file, and a file saved from a fresh model would only pass the load
+    # check by accident (it counts tensors that changed, and only the random adapter A and critic init could).
+    # Scoring it is therefore its own mode: the model is built exactly as for a checkpoint, under --regime, and
+    # left at initialisation. Adapter B starts at zero, so the adapters contribute nothing and the actions are the
+    # pretrained policy's. Records are labelled cycle 0, the step a training run starts from.
+    which.add_argument("--base_only", action="store_true",
+                       help="score the pretrained policy (zero-initialised adapters) instead of a checkpoint")
     p.add_argument("--output_dir", required=True, help="where the per episode records are written")
 
     p.add_argument("--episodes", type=int, required=True, help="episodes per task")
@@ -156,10 +164,11 @@ def check_matches_the_run(args, produced_under: dict) -> None:
 
 def main(argv=None):
     args = parse_args(argv)
-    if os.path.isdir(args.checkpoint):
-        raise SystemExit("--checkpoint must be a file, not a directory: %s" % args.checkpoint)
-    if not os.path.isfile(args.checkpoint):
-        raise SystemExit("--checkpoint names no file: %s" % args.checkpoint)
+    if not args.base_only:
+        if os.path.isdir(args.checkpoint):
+            raise SystemExit("--checkpoint must be a file, not a directory: %s" % args.checkpoint)
+        if not os.path.isfile(args.checkpoint):
+            raise SystemExit("--checkpoint names no file: %s" % args.checkpoint)
     # Zero episodes measures nothing and, because the expectation is the product of tasks and episodes, leaves
     # the completeness gate with nothing to require. Records from an earlier run at the same checkpoint step are
     # then read as this run's, and a rate is printed under a name that did not earn it.
@@ -203,10 +212,16 @@ def main(argv=None):
                         args.adapter_rank, args.adapter_alpha,
                         enforce_surface=False)
 
-    step, changed, produced_under = load_policy_only(args.checkpoint, model)
-    print("  [checkpoint] %s at step %d, %d tensors changed on load"
-          % (os.path.basename(args.checkpoint), step, changed), flush=True)
-    check_matches_the_run(args, produced_under)
+    if args.base_only:
+        step, label = 0, "base_policy"
+        print("  [checkpoint] none: scoring the pretrained policy with zero-initialised adapters under regime %s, "
+              "records labelled cycle 0. Nothing records how a run to compare against was configured, so match "
+              "--regime, --denoise_steps and --action_steps to it by hand." % args.regime, flush=True)
+    else:
+        step, changed, produced_under = load_policy_only(args.checkpoint, model)
+        label = os.path.basename(args.checkpoint)
+        print("  [checkpoint] %s at step %d, %d tensors changed on load" % (label, step, changed), flush=True)
+        check_matches_the_run(args, produced_under)
 
     ve, _task_of, _init_obs, suite_limit = build_env(tasks, args.horizon, args.seed)
     env_pre, env_post = make_processors(tasks[0][0], model.lerobot_cfg)
@@ -229,7 +244,7 @@ def main(argv=None):
         ve.close()
 
     reading = EvalReading(events_path, list(range(len(tasks))), args.episodes, cycle=step)
-    if not gate({os.path.basename(args.checkpoint): reading}):
+    if not gate({label: reading}):
         return 1
 
     print("success rate by budget")
