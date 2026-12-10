@@ -183,7 +183,7 @@ Workstream B, perturbation framework:
 - [x] Shared perturbation specifications (`feature/b-perturbation-spec`, not merged)
 - [ ] Visual perturbations: brightness, contrast, and observation noise
 - [ ] Spatial perturbations: initial object position
-- [ ] Reproducible perturbation sampling
+- [x] Reproducible perturbation sampling (`feature/b-perturbation-spec`, not merged)
 - [ ] One integration hook for training and evaluation
 
 Workstream C, beyond the seeds already on `flow-rl`:
