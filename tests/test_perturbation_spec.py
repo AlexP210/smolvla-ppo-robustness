@@ -7,8 +7,10 @@ These do not import PPO, evaluation, the simulator, or PyTorch. They check the r
 validation of documents, and the identity rules.
 """
 
+import copy
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
@@ -77,12 +79,98 @@ def test_band_lookup_rejects_bad_requests() -> None:
         raise SystemExit("band accepted %r" % (args,))
 
 
+CONTRACT_EXAMPLE = {
+    "schema": "perturbation_v1", "name": "brightness", "family": "visual", "split": "seen",
+    "severity": 2, "params": {"delta": 0.06},
+}
+
+
+def _rejects(document, fragment: str, message: str) -> None:
+    try:
+        ps.validate_spec(document)
+    except ValueError as error:
+        _check(fragment in str(error), "%s, but the error said %r" % (message, str(error)))
+        return
+    raise SystemExit(message)
+
+
+def test_the_contract_example_loads_with_defaults_filled_in() -> None:
+    spec = ps.validate_spec(CONTRACT_EXAMPLE)
+    _check(spec["probability"] == 1.0, "probability must default to 1")
+    _check(spec["randomness"] == "episode", "brightness must default to episode level randomness")
+    _check(spec["params"] == {"delta": 0.06}, "params must survive validation")
+    extra = dict(CONTRACT_EXAMPLE, unknown_key="ignored")
+    _check("unknown_key" not in ps.validate_spec(extra), "a reader must ignore keys it does not know")
+
+
+def test_bad_documents_are_rejected() -> None:
+    cases = [
+        (dict(CONTRACT_EXAMPLE, schema="perturbation_v2"), "schema", "wrong schema"),
+        (dict(CONTRACT_EXAMPLE, name="sepia"), "unknown perturbation name", "unknown name"),
+        (dict(CONTRACT_EXAMPLE, family="spatial"), "family", "family that does not match the name"),
+        (dict(CONTRACT_EXAMPLE, severity=4), "severity", "severity above 3"),
+        (dict(CONTRACT_EXAMPLE, severity=-1), "severity", "negative severity"),
+        (dict(CONTRACT_EXAMPLE, severity=True), "severity", "a boolean severity"),
+        (dict(CONTRACT_EXAMPLE, probability=1.5), "probability", "probability above 1"),
+        (dict(CONTRACT_EXAMPLE, probability=-0.1), "probability", "negative probability"),
+        (dict(CONTRACT_EXAMPLE, randomness="sometimes"), "randomness", "unknown randomness level"),
+        (dict(CONTRACT_EXAMPLE, name="target_shift", family="spatial", params={}, randomness="observation"),
+         "randomness", "observation randomness on a reset perturbation"),
+        (dict(CONTRACT_EXAMPLE, params={"gain": 0.06}), "no parameter", "unknown parameter"),
+        (dict(CONTRACT_EXAMPLE, params={"delta": "0.06"}), "must be a number", "string parameter"),
+    ]
+    for document, fragment, message in cases:
+        _rejects(document, fragment, "validation accepted a " + message)
+
+
+def test_a_document_cannot_be_both_seen_and_unseen() -> None:
+    for split in (["seen", "unseen"], "seen,unseen", "seen+unseen", ("seen", "unseen"), None, "train"):
+        _rejects(dict(CONTRACT_EXAMPLE, split=split), "split", "validation accepted split %r" % (split,))
+
+
+def test_fixed_params_must_sit_in_their_own_band() -> None:
+    # The original contract example, delta 0.2 under seen, lies in the unseen range here and must not load.
+    _rejects(dict(CONTRACT_EXAMPLE, params={"delta": 0.2}), "outside", "a seen spec with an unseen magnitude")
+    for delta in (-0.06, 0.05, 0.08):
+        ps.validate_spec(dict(CONTRACT_EXAMPLE, params={"delta": delta}))
+    unseen = dict(CONTRACT_EXAMPLE, split="unseen", severity=1)
+    _rejects(dict(unseen, params={"delta": 0.06}), "outside", "an unseen spec with a seen magnitude")
+    ps.validate_spec(dict(unseen, params={"delta": -0.15}))
+    noise = {"schema": "perturbation_v1", "name": "gaussian_noise", "family": "visual", "split": "seen",
+             "severity": 1, "params": {"sigma": -0.007}}
+    _rejects(noise, "negative", "a negative noise sigma")
+
+
+def test_save_and_load_round_trip_keeps_params() -> None:
+    original = ps.validate_spec(dict(CONTRACT_EXAMPLE, probability=0.5, randomness="observation"))
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "spec.json")
+        ps.save_spec(original, path)
+        loaded = ps.load_spec(path)
+        _check(loaded == original, "a saved spec must load back equal")
+        _check(loaded["params"] == {"delta": 0.06}, "params must survive the round trip")
+        bad = copy.deepcopy(original)
+        bad["severity"] = 9
+        bad_path = os.path.join(folder, "bad.json")
+        try:
+            ps.save_spec(bad, bad_path)
+        except ValueError:
+            _check(not os.path.exists(bad_path), "an invalid spec must not leave a file behind")
+        else:
+            raise SystemExit("save_spec wrote an invalid spec")
+
+
 def main() -> None:
     test_every_name_has_three_bands_in_both_splits()
     test_seen_and_unseen_never_overlap()
     test_bands_grow_with_severity_and_form_one_ladder()
     test_spatial_shifts_stay_inside_the_declared_bound()
     test_band_lookup_rejects_bad_requests()
+    test_the_contract_example_loads_with_defaults_filled_in()
+    test_bad_documents_are_rejected()
+    test_a_document_cannot_be_both_seen_and_unseen()
+    test_fixed_params_must_sit_in_their_own_band()
+    test_save_and_load_round_trip_keeps_params()
     print("PERTURBATION_SPEC_PASS")
 
 

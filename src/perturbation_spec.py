@@ -24,6 +24,8 @@ contrast), so its range describes the absolute value and the sampler chooses the
 
 from __future__ import annotations
 
+import json
+
 SCHEMA = "perturbation_v1"
 SPLITS = ("nominal", "seen", "unseen")
 FAMILIES = ("visual", "spatial")
@@ -154,3 +156,91 @@ def band(name, param, split, severity):
     if severity not in (1, 2, 3):
         raise ValueError("severity must be 1, 2, or 3 to have a range, got %r" % (severity,))
     return entry[split][severity - 1]
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _check_params(name, split, severity, params):
+    """Reject a fixed parameter that is unknown, not a number, or outside the range of its split and severity.
+
+    A fixed value must sit in its own band. Accepting an extreme value under the seen split would let a run
+    train on a magnitude that the evaluation treats as unseen, which is the leak the split exists to prevent.
+    """
+    if not isinstance(params, dict):
+        raise ValueError("params must be a JSON object, got %r" % (type(params).__name__,))
+    for param, value in params.items():
+        if param not in REGISTRY[name]["params"]:
+            raise ValueError("%s has no parameter %r" % (name, param))
+        if not _is_number(value):
+            raise ValueError("parameter %s of %s must be a number, got %r" % (param, name, value))
+        if split == "nominal" or severity == 0:
+            raise ValueError("an identity spec must have empty params, got %r" % (param,))
+        low, high = band(name, param, split, severity)
+        if not low <= abs(value) <= high:
+            raise ValueError("parameter %s of %s is %r, outside the %s severity %d range %r"
+                             % (param, name, value, split, severity, (low, high)))
+        if not REGISTRY[name]["params"][param]["signed"] and value < 0:
+            raise ValueError("parameter %s of %s cannot be negative" % (param, name))
+
+
+def validate_spec(document):
+    """Check one perturbation_v1 document and return a normalized copy with the defaults filled in.
+
+    Unknown keys are dropped, since a reader of a shared schema ignores keys it does not know. The probability
+    defaults to 1 and the randomness level defaults to the one the registry lists for that name.
+    """
+    if not isinstance(document, dict):
+        raise ValueError("a perturbation spec must be a JSON object")
+    if document.get("schema") != SCHEMA:
+        raise ValueError("schema must be %r, got %r" % (SCHEMA, document.get("schema")))
+
+    name = document.get("name")
+    if name not in REGISTRY:
+        raise ValueError("unknown perturbation name %r" % (name,))
+
+    family = document.get("family")
+    if family != REGISTRY[name]["family"]:
+        raise ValueError("%s is a %s perturbation, got family %r" % (name, REGISTRY[name]["family"], family))
+
+    # Exactly one split, as a plain string. A list or a joined string naming both seen and unseen is refused.
+    split = document.get("split")
+    if not isinstance(split, str) or split not in SPLITS:
+        raise ValueError("split must be exactly one of %s, got %r" % (", ".join(SPLITS), split))
+
+    severity = document.get("severity")
+    if isinstance(severity, bool) or severity not in SEVERITIES:
+        raise ValueError("severity must be one of %s, got %r" % (SEVERITIES, severity))
+
+    probability = document.get("probability", 1.0)
+    if not _is_number(probability) or not 0.0 <= probability <= 1.0:
+        raise ValueError("probability must be a number in [0, 1], got %r" % (probability,))
+
+    randomness = document.get("randomness", REGISTRY[name]["randomness"])
+    if randomness not in RANDOMNESS:
+        raise ValueError("randomness must be one of %s, got %r" % (RANDOMNESS, randomness))
+    if randomness == "observation" and name not in OBSERVATION_LEVEL_NAMES:
+        raise ValueError("%s acts once at reset, so its randomness cannot be observation" % name)
+
+    params = document.get("params", {})
+    _check_params(name, split, severity, params)
+
+    return {
+        "schema": SCHEMA, "name": name, "family": family, "split": split, "severity": severity,
+        "probability": float(probability), "randomness": randomness, "params": dict(params),
+    }
+
+
+def load_spec(path):
+    """Read a perturbation_v1 file and return the validated spec."""
+    with open(path, encoding="utf-8") as handle:
+        return validate_spec(json.load(handle))
+
+
+def save_spec(spec, path):
+    """Validate a spec and write it as JSON. A spec that would not load back is never written."""
+    document = validate_spec(spec)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, indent=2, sort_keys=True)
+        handle.write("\n")
