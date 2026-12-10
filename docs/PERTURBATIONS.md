@@ -92,8 +92,40 @@ With episode level randomness the magnitudes are the same on every decision of a
 
 The distractor burst is an episode level perturbation. Its start decision, patch position, color, and length are drawn once per episode, and the burst covers a fixed window of consecutive decisions.
 
+## Scene perturbations
+
+`src/perturbation_scene.py` applies the perturbations that change the scene. They run inside the simulator worker, on the live simulation, after a stored initial state has been loaded. They never edit the task files or the scene description and they never add a body, so the task and its success check are the benchmark's own.
+
+The worker hook is in `src/env_libero.py`. The library resets by loading a stored state and then stepping the simulator with a zero action so that objects settle, and it offers no hook between the two. `install_reset_callback` wraps the call that loads the state, so the scene edit runs after the state is loaded and before the settle steps. A moved object therefore lands on the table before the policy sees the first frame. The drawn parameters are written into the worker with `set_attr("reset_params", ...)`, which `EpisodeCapWrapper` forwards to the inner environment like the initial state selector. `reset_params` is None by default, and with None and nothing edited the hook reads and changes nothing, so every existing reset is unchanged. What the hook did on the latest reset is kept in `last_reset_report`.
+
+| Perturbation | What changes |
+| --- | --- |
+| `target_shift` | The first object named by the task goal moves in the table plane by the drawn distance and direction. Its height and orientation are kept and its velocity is zeroed |
+| `receptacle_shift` | The object that owns the goal's region name, such as `basket_1` for `basket_1_contain_region`, moves the same way. A fixture without a free joint is moved through its body position instead |
+| `obstacle` | One existing free object that is not part of the task is placed on the line from the gripper to the target, a sideways distance from the line that depends on the severity. A smaller offset blocks more |
+| `camera_pose` | The `agentview` camera moves sideways and turns about the vertical axis, so it keeps its tilt |
+
+Safeguards, all checked by the tests on a fake simulator:
+
+- No object moves farther than 0.10 m, and no shifted object starts within 0.06 m of another or past 0.45 m from the table center. A blocked draw is tried again in a direction turned by a multiple of 45 degrees at the same distance, which needs no second random number. If every turn is blocked the shift is skipped and the report says so.
+- An obstacle starts at least 0.10 m from the target. It is never a task object. If no point on the line is free, it is skipped and reported.
+- The original body position of a moved fixture and the original pose of the camera are cached and restored at the start of every reset, so one episode's edit never carries into the next.
+- A nominal reset, an identity spec, a probability draw that does not fire, and the image perturbations all leave the simulator untouched.
+- A combined draw applies its scene parts in a fixed order, target, receptacle, obstacle, camera, and updates the simulator once.
+
+### What the LIBERO check showed
+
+The scene functions were run once on the real simulator, on LIBERO-Long task 0 (put both the alphabet soup and the tomato sauce in the basket), stored initial state 0, with the seen and unseen severity 3 draws from the sampler. This was a check that the edits work, and not a measurement of any policy.
+
+- A nominal reset is pixel identical when repeated, and a nominal reset after any of the perturbed resets is pixel identical to the first one, so nothing carries over.
+- The target and receptacle moved by the requested distance and the other objects stayed. The simulator stepped 20 zero actions after a perturbed reset without error.
+- The camera move changes the main image a lot, by a mean of about 23 of 255 at seen severity 3 and about 37 at unseen severity 3, and leaves the wrist image unchanged. A rendered frame at unseen severity 3 shows a turn of about 15 degrees that puts some objects near the frame edge.
+- Three things to know about the obstacle on this task. First, at callback time every object is near table height, but ketchup, orange juice, and milk rise to 0.9 to 1.05 m while settling, so the height test cannot tell which surface an object will end on. The nearest free object here is the milk, and moving it brings it down onto the table. Second, a first version that placed the obstacle 0.08 m from the can pushed the can about 0.1 m while the carton settled, which is why the clearance from the target is 0.10 m. Third, with that clearance the obstacle left the target in place at unseen severity 3 and nudged it by 3.8 cm at seen severity 3. An obstacle can therefore disturb the target slightly, and the report does not record that.
+
+Only task 0 was checked. Other tasks have other layouts, and objects that are stacked or inside a container were not examined. The ranges have not been compared against policy success.
+
 ## What is not done
 
-- Applying a spec to images or to the simulator. Image functions are planned for `feature/b-visual`, and the worker reset callback and scene edits for `feature/b-spatial`.
-- Any change to `src/rollout.py` or `src/evaluate.py`. That hook waits for agreement with Workstreams A and C.
+- Any change to `src/rollout.py` or `src/evaluate.py`. Nothing calls `apply_reset_params` or sets `reset_params` yet, and that hook waits for agreement with Workstreams A and C.
+- Image perturbations, which are planned for `feature/b-visual`.
 - Any measurement of how a policy behaves under these perturbations.
