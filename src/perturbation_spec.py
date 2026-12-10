@@ -32,6 +32,10 @@ FAMILIES = ("visual", "spatial")
 SEVERITIES = (0, 1, 2, 3)
 RANDOMNESS = ("episode", "observation")
 
+# A combined spec applies several perturbations in one episode. It carries a list of ordinary specs, called
+# components, and every component must use the same split as the combined spec itself.
+COMBINED = "combined"
+
 # Where in the pipeline a perturbation is applied. "image" runs on the camera tensors after the LIBERO
 # processor. "reset" runs inside the simulator worker after the stored initial state is loaded.
 STAGES = ("image", "reset")
@@ -197,6 +201,8 @@ def validate_spec(document):
         raise ValueError("schema must be %r, got %r" % (SCHEMA, document.get("schema")))
 
     name = document.get("name")
+    if name == COMBINED:
+        return _validate_combined(document)
     if name not in REGISTRY:
         raise ValueError("unknown perturbation name %r" % (name,))
 
@@ -232,6 +238,39 @@ def validate_spec(document):
     }
 
 
+def _validate_combined(document):
+    """Check a combined spec. Its components are validated as ordinary specs and may not be combined again."""
+    if document.get("family") != COMBINED:
+        raise ValueError("a combined spec must have family %r, got %r" % (COMBINED, document.get("family")))
+    split = document.get("split")
+    if not isinstance(split, str) or split not in SPLITS:
+        raise ValueError("split must be exactly one of %s, got %r" % (", ".join(SPLITS), split))
+    severity = document.get("severity")
+    if isinstance(severity, bool) or severity not in SEVERITIES:
+        raise ValueError("severity must be one of %s, got %r" % (SEVERITIES, severity))
+    probability = document.get("probability", 1.0)
+    if not _is_number(probability) or not 0.0 <= probability <= 1.0:
+        raise ValueError("probability must be a number in [0, 1], got %r" % (probability,))
+    if document.get("params"):
+        raise ValueError("a combined spec has no params of its own, set them on its components")
+
+    components = document.get("components")
+    if not isinstance(components, list) or not components:
+        raise ValueError("a combined spec needs a non-empty list of components")
+    checked = []
+    for component in components:
+        if isinstance(component, dict) and component.get("name") == COMBINED:
+            raise ValueError("a combined spec cannot contain another combined spec")
+        checked.append(validate_spec(component))
+        if checked[-1]["split"] != split:
+            raise ValueError("every component must use the split of the combined spec (%s), got %s for %s"
+                             % (split, checked[-1]["split"], checked[-1]["name"]))
+    return {
+        "schema": SCHEMA, "name": COMBINED, "family": COMBINED, "split": split, "severity": severity,
+        "probability": float(probability), "randomness": "episode", "params": {}, "components": checked,
+    }
+
+
 def load_spec(path):
     """Read a perturbation_v1 file and return the validated spec."""
     with open(path, encoding="utf-8") as handle:
@@ -253,7 +292,11 @@ def is_identity(spec):
     is the rule that lets one code path run nominal and perturbed episodes with no special case.
     """
     spec = validate_spec(spec)
-    return spec["split"] == "nominal" or spec["severity"] == 0
+    if spec["split"] == "nominal" or spec["severity"] == 0:
+        return True
+    if spec["name"] == COMBINED:
+        return all(is_identity(component) for component in spec["components"])
+    return False
 
 
 def identity_spec():

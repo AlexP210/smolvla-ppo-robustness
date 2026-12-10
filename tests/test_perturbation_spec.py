@@ -193,6 +193,56 @@ def test_an_identity_spec_cannot_carry_params() -> None:
     _rejects(dict(CONTRACT_EXAMPLE, split="nominal"), "empty params", "nominal with a fixed parameter")
 
 
+def _combined(split: str, *components, severity: int = 2) -> dict:
+    return {"schema": "perturbation_v1", "name": "combined", "family": "combined", "split": split,
+            "severity": severity, "components": list(components)}
+
+
+def _component(name: str, split: str, severity: int) -> dict:
+    return {"schema": "perturbation_v1", "name": name, "family": ps.REGISTRY[name]["family"], "split": split,
+            "severity": severity, "params": {}}
+
+
+def test_a_combined_spec_round_trips_and_keeps_its_components() -> None:
+    spec = ps.validate_spec(_combined("seen", _component("brightness", "seen", 2),
+                                      _component("target_shift", "seen", 1)))
+    _check([c["name"] for c in spec["components"]] == ["brightness", "target_shift"],
+           "components must keep their order")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "combined.json")
+        ps.save_spec(spec, path)
+        _check(ps.load_spec(path) == spec, "a combined spec must load back equal")
+
+
+def test_a_combined_spec_cannot_mix_splits() -> None:
+    mixed = _combined("seen", _component("brightness", "seen", 2), _component("contrast", "unseen", 1))
+    _rejects(mixed, "split of the combined spec", "a combined spec that mixes seen and unseen components")
+    _rejects(_combined("unseen", _component("brightness", "seen", 2)), "split of the combined spec",
+             "components whose split differs from the combined spec")
+
+
+def test_a_combined_spec_rejects_bad_shapes() -> None:
+    _rejects(_combined("seen"), "non-empty list", "a combined spec with no components")
+    nested = _combined("seen", _combined("seen", _component("brightness", "seen", 1)))
+    _rejects(nested, "another combined", "a nested combined spec")
+    _rejects(dict(_combined("seen", _component("brightness", "seen", 1)), family="visual"), "family",
+             "a combined spec with the wrong family")
+    _rejects(dict(_combined("seen", _component("brightness", "seen", 1)), params={"delta": 0.1}), "no params",
+             "a combined spec with params of its own")
+
+
+def test_a_combined_spec_of_identity_components_is_the_identity() -> None:
+    zero = _combined("seen", _component("brightness", "seen", 0), _component("contrast", "seen", 0))
+    _check(ps.is_identity(zero), "combined components at severity 0 must be the identity")
+    _check(ps.normalized(zero) == ps.identity_spec(), "that combined spec must normalize to the identity")
+    _check(ps.is_identity(_combined("nominal", _component("brightness", "nominal", 3))),
+           "a nominal combined spec must be the identity")
+    _check(ps.is_identity(_combined("seen", _component("brightness", "seen", 2), severity=0)),
+           "a combined spec at severity 0 must be the identity")
+    live = _combined("seen", _component("brightness", "seen", 0), _component("contrast", "seen", 1))
+    _check(not ps.is_identity(live), "one live component keeps the combined spec from being the identity")
+
+
 def main() -> None:
     test_every_name_has_three_bands_in_both_splits()
     test_seen_and_unseen_never_overlap()
@@ -208,6 +258,10 @@ def main() -> None:
     test_the_nominal_split_is_the_identity_at_any_severity_and_probability()
     test_a_real_perturbation_is_not_the_identity()
     test_an_identity_spec_cannot_carry_params()
+    test_a_combined_spec_round_trips_and_keeps_its_components()
+    test_a_combined_spec_cannot_mix_splits()
+    test_a_combined_spec_rejects_bad_shapes()
+    test_a_combined_spec_of_identity_components_is_the_identity()
     print("PERTURBATION_SPEC_PASS")
 
 

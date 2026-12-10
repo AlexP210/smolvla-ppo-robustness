@@ -180,7 +180,7 @@ Workstream A:
 
 Workstream B, perturbation framework:
 
-- [ ] Shared perturbation specifications
+- [x] Shared perturbation specifications (`feature/b-perturbation-spec`, not merged)
 - [ ] Visual perturbations: brightness, contrast, and observation noise
 - [ ] Spatial perturbations: initial object position
 - [ ] Reproducible perturbation sampling
