@@ -85,6 +85,27 @@ def test_contrast_is_per_image_in_a_batch() -> None:
     _check(torch.allclose(out[1], pv.adjust_contrast(dark, 0.5)), "batch row 1 must match the single image")
 
 
+def test_color_shift_scales_each_channel() -> None:
+    image = _image()
+    out = pv.shift_color(image, [1.1, 1.0, 0.9])
+    _check(torch.allclose(out[0], (image[0] * 1.1).clamp(0, 1)), "the red channel must scale by its gain")
+    _check(torch.equal(out[1], image[1]), "a gain of 1 must leave the green channel alone")
+    _check(torch.allclose(out[2], image[2] * 0.9), "the blue channel must scale by its gain")
+    _check(pv.shift_color(image, [2.0, 2.0, 2.0]).max().item() == 1.0, "a large gain must clamp to 1")
+
+
+def test_color_shift_identity_and_batches() -> None:
+    image = _image()
+    _check(torch.equal(pv.shift_color(image, [1.0, 1.0, 1.0]), image), "gains of 1 must be the identity")
+    batch = torch.stack([image, image * 0.5])
+    out = pv.shift_color(batch, [1.2, 1.0, 0.8])
+    _check(out.shape == batch.shape and out.dtype == torch.float32, "shape and dtype must be kept")
+    _check(torch.allclose(out[1], pv.shift_color(batch[1], [1.2, 1.0, 0.8])), "batch rows must match singles")
+    snapshot = batch.clone()
+    pv.shift_color(batch, [0.9, 1.1, 1.0])
+    _check(torch.equal(batch, snapshot), "color shift wrote into its input")
+
+
 def main() -> None:
     test_brightness_adds_the_delta_and_clamps()
     test_contrast_matches_the_closed_form_on_a_2x2_image()
@@ -92,6 +113,8 @@ def main() -> None:
     test_values_stay_in_range_and_shape_and_dtype_are_kept()
     test_the_input_is_never_written_into()
     test_contrast_is_per_image_in_a_batch()
+    test_color_shift_scales_each_channel()
+    test_color_shift_identity_and_batches()
     print("PERTURBATION_VISUAL_PASS")
 
 

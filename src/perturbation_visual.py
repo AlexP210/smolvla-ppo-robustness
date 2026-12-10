@@ -32,3 +32,13 @@ def adjust_contrast(image: torch.Tensor, delta: float) -> torch.Tensor:
     factor = 1.0 + delta
     mean = image.mean(dim=(-3, -2, -1), keepdim=True)
     return ((image - mean) * factor + mean).clamp(0.0, 1.0)
+
+
+def shift_color(image: torch.Tensor, gains) -> torch.Tensor:
+    """Multiply the red, green, and blue channels by one gain each.
+
+    A gain of 1 leaves a channel alone. The sampler draws gains that average 1, so the shift changes the hue of
+    the scene more than its overall brightness.
+    """
+    gains = torch.as_tensor(gains, dtype=image.dtype, device=image.device).reshape(3, 1, 1)
+    return (image * gains).clamp(0.0, 1.0)
