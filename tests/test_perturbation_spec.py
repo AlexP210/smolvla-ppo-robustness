@@ -160,6 +160,39 @@ def test_save_and_load_round_trip_keeps_params() -> None:
             raise SystemExit("save_spec wrote an invalid spec")
 
 
+def _every_name_spec(split: str, severity: int, **extra) -> list:
+    return [dict({"schema": "perturbation_v1", "name": name, "family": entry["family"], "split": split,
+                  "severity": severity, "params": {}}, **extra) for name, entry in ps.REGISTRY.items()]
+
+
+def test_severity_zero_is_the_identity_for_every_name() -> None:
+    for split in ("seen", "unseen"):
+        for spec in _every_name_spec(split, 0):
+            _check(ps.is_identity(spec), "%s severity 0 under %s must be the identity" % (spec["name"], split))
+            _check(ps.normalized(spec) == ps.identity_spec(),
+                   "%s severity 0 must compare equal to the identity" % spec["name"])
+
+
+def test_the_nominal_split_is_the_identity_at_any_severity_and_probability() -> None:
+    for severity in ps.SEVERITIES:
+        for probability in (0.0, 0.5, 1.0):
+            for spec in _every_name_spec("nominal", severity, probability=probability):
+                _check(ps.is_identity(spec), "%s nominal must be the identity" % spec["name"])
+                _check(ps.normalized(spec) == ps.identity_spec(), "nominal must normalize to the identity")
+
+
+def test_a_real_perturbation_is_not_the_identity() -> None:
+    for split in ("seen", "unseen"):
+        for spec in _every_name_spec(split, 1):
+            _check(not ps.is_identity(spec), "%s severity 1 under %s must change something" % (spec["name"], split))
+            _check(ps.normalized(spec) != ps.identity_spec(), "a real perturbation equals the identity")
+
+
+def test_an_identity_spec_cannot_carry_params() -> None:
+    _rejects(dict(CONTRACT_EXAMPLE, severity=0), "empty params", "severity 0 with a fixed parameter")
+    _rejects(dict(CONTRACT_EXAMPLE, split="nominal"), "empty params", "nominal with a fixed parameter")
+
+
 def main() -> None:
     test_every_name_has_three_bands_in_both_splits()
     test_seen_and_unseen_never_overlap()
@@ -171,6 +204,10 @@ def main() -> None:
     test_a_document_cannot_be_both_seen_and_unseen()
     test_fixed_params_must_sit_in_their_own_band()
     test_save_and_load_round_trip_keeps_params()
+    test_severity_zero_is_the_identity_for_every_name()
+    test_the_nominal_split_is_the_identity_at_any_severity_and_probability()
+    test_a_real_perturbation_is_not_the_identity()
+    test_an_identity_spec_cannot_carry_params()
     print("PERTURBATION_SPEC_PASS")
 
 

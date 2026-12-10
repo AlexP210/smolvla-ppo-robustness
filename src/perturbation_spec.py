@@ -244,3 +244,27 @@ def save_spec(spec, path):
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(document, handle, indent=2, sort_keys=True)
         handle.write("\n")
+
+
+def is_identity(spec):
+    """True when applying this spec changes neither the observation nor the simulator state.
+
+    The nominal split and severity zero are both the identity, whatever the probability or the params say. This
+    is the rule that lets one code path run nominal and perturbed episodes with no special case.
+    """
+    spec = validate_spec(spec)
+    return spec["split"] == "nominal" or spec["severity"] == 0
+
+
+def identity_spec():
+    """The one canonical identity spec, which every identity spec normalizes to."""
+    return {"schema": SCHEMA, "name": "brightness", "family": "visual", "split": "nominal", "severity": 0,
+            "probability": 1.0, "randomness": "episode", "params": {}}
+
+
+def normalized(spec):
+    """Validate a spec and map every identity spec to the same canonical identity, so they compare equal."""
+    spec = validate_spec(spec)
+    if is_identity(spec):
+        return identity_spec()
+    return spec
