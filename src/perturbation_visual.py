@@ -17,6 +17,16 @@ from __future__ import annotations
 
 import torch
 
+try:
+    from . import perturbation_sample as sample
+    from . import perturbation_spec as spec_module
+except ImportError:
+    import perturbation_sample as sample
+    import perturbation_spec as spec_module
+
+# The camera tensors in the dictionary that `adapt_observation` returns. Nothing else is ever changed.
+IMAGE_KEYS = ("main_images", "wrist_images")
+
 
 def adjust_brightness(image: torch.Tensor, delta: float) -> torch.Tensor:
     """Add `delta` to every value. A positive delta brightens and a negative delta darkens."""
@@ -86,3 +96,59 @@ def add_distractor_burst(image: torch.Tensor, params: dict, decision: int) -> to
     color = torch.as_tensor(params["color"], dtype=image.dtype, device=image.device).reshape(3, 1, 1)
     out[..., top:top + side, left:left + side] = color
     return out
+
+
+def apply_params(image: torch.Tensor, params: dict, camera_index: int = 0) -> torch.Tensor:
+    """Apply the drawn parameters of one perturbation to one image, or a combined set in order.
+
+    Parameters that describe the scene and not the image, such as an object shift or a camera move at reset, do
+    nothing here. They are applied inside the simulator worker instead.
+    """
+    if not params.get("active"):
+        return image
+    name = params["name"]
+    if name == spec_module.COMBINED:
+        for part in params["components"]:
+            image = apply_params(image, part, camera_index)
+        return image
+    if name == "brightness":
+        return adjust_brightness(image, params["delta"])
+    if name == "contrast":
+        return adjust_contrast(image, params["delta"])
+    if name == "color_shift":
+        return shift_color(image, params["gains"])
+    if name == "gaussian_noise":
+        return add_gaussian_noise(image, params["sigma"], camera_seed(params["pixel_seed"], camera_index))
+    if name == "distractor_burst":
+        return add_distractor_burst(image, params, params["decision"])
+    return image
+
+
+def perturb_images(env_obs: dict, spec: dict, episode_ids, decision: int, base_seed: int = 0) -> dict:
+    """Return a copy of an observation dictionary whose camera images carry the perturbation.
+
+    `episode_ids` has one id per row of the batch, in row order. Each row is perturbed from its own episode id,
+    so a row gets the same result whatever the other rows are, and the same episode gets the same perturbation
+    in every batch it appears in. Only the keys in `IMAGE_KEYS` are replaced, with new tensors. The states, the
+    task text, and the input dictionary itself are not changed. The two cameras share the spec but get
+    different noise patterns.
+
+    An identity spec returns a copy that holds the original tensors.
+    """
+    spec = spec_module.validate_spec(spec)
+    result = dict(env_obs)
+    if spec_module.is_identity(spec):
+        return result
+    ids = [int(episode_id) for episode_id in episode_ids]
+    for camera_index, key in enumerate(IMAGE_KEYS):
+        images = env_obs.get(key)
+        if images is None:
+            continue
+        if images.shape[0] != len(ids):
+            raise ValueError("%s has %d rows and %d episode ids were given" % (key, images.shape[0], len(ids)))
+        out = images.clone()
+        for row, episode_id in enumerate(ids):
+            params = sample.observation_params(spec, episode_id, decision, base_seed)
+            out[row] = apply_params(images[row], params, camera_index)
+        result[key] = out
+    return result

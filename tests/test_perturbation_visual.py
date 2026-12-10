@@ -13,6 +13,8 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
+import perturbation_sample as sample  # noqa: E402
+import perturbation_spec as ps  # noqa: E402
 import perturbation_visual as pv  # noqa: E402
 
 
@@ -183,6 +185,118 @@ def test_the_patch_stays_inside_the_image_and_input_is_unchanged() -> None:
     _check(bool((both[0] != image).any()) and bool((both[1] != image).any()), "a batch must get the patch")
 
 
+def _spec(name: str, split: str = "seen", severity: int = 2, **extra) -> dict:
+    return dict({"schema": "perturbation_v1", "name": name, "family": ps.REGISTRY[name]["family"],
+                 "split": split, "severity": severity, "params": {}}, **extra)
+
+
+def _obs(rows: int = 3) -> dict:
+    generator = torch.Generator().manual_seed(5)
+    return {"main_images": 0.2 + 0.6 * torch.rand(rows, 3, 16, 16, generator=generator),
+            "wrist_images": 0.2 + 0.6 * torch.rand(rows, 3, 16, 16, generator=generator),
+            "states": torch.arange(rows * 8, dtype=torch.float32).reshape(rows, 8),
+            "task_descriptions": ["put the bowl on the plate"] * rows}
+
+
+def test_only_the_camera_images_change() -> None:
+    obs = _obs()
+    out = pv.perturb_images(obs, _spec("brightness"), [0, 1, 2], decision=0)
+    _check(not torch.equal(out["main_images"], obs["main_images"]), "the main images must change")
+    _check(not torch.equal(out["wrist_images"], obs["wrist_images"]), "the wrist images must change")
+    _check(torch.equal(out["states"], obs["states"]), "the states must not change")
+    _check(out["task_descriptions"] == obs["task_descriptions"], "the task text must not change")
+    _check(out is not obs and set(out) == set(obs), "the result must be a new dictionary with the same keys")
+
+
+def test_the_input_dictionary_and_tensors_are_never_written_into() -> None:
+    obs = _obs()
+    snapshot = {k: (v.clone() if torch.is_tensor(v) else list(v)) for k, v in obs.items()}
+    for name in ("brightness", "contrast", "color_shift", "gaussian_noise"):
+        pv.perturb_images(obs, _spec(name), [0, 1, 2], decision=3)
+    for key, value in snapshot.items():
+        same = torch.equal(obs[key], value) if torch.is_tensor(value) else obs[key] == value
+        _check(same, "perturb_images wrote into the input %s" % key)
+
+
+def test_identity_probability_zero_and_scene_specs_leave_images_equal() -> None:
+    obs = _obs()
+    for spec in (_spec("brightness", severity=0), _spec("brightness", split="nominal", severity=3),
+                 _spec("brightness", probability=0.0), _spec("target_shift"), _spec("obstacle"),
+                 _spec("camera_pose")):
+        out = pv.perturb_images(obs, spec, [0, 1, 2], decision=0)
+        _check(torch.equal(out["main_images"], obs["main_images"]) and
+               torch.equal(out["wrist_images"], obs["wrist_images"]),
+               "%s severity %d must leave the images equal" % (spec["name"], spec["severity"]))
+
+
+def test_a_row_depends_on_its_episode_id_and_not_on_the_batch() -> None:
+    obs = _obs()
+    for name in ("brightness", "contrast", "color_shift", "gaussian_noise"):
+        spec = _spec(name, "unseen", 2)
+        mixed = pv.perturb_images(obs, spec, [3, 9, 3], decision=4, base_seed=2)
+        solo = pv.perturb_images({"main_images": obs["main_images"][1:2], "wrist_images": obs["wrist_images"][1:2]},
+                                 spec, [9], decision=4, base_seed=2)
+        _check(torch.equal(mixed["main_images"][1], solo["main_images"][0]),
+               "%s row for episode 9 changed with the batch" % name)
+        same_id = pv.perturb_images({"main_images": obs["main_images"][:1].repeat(2, 1, 1, 1),
+                                     "wrist_images": obs["wrist_images"][:1].repeat(2, 1, 1, 1)},
+                                    spec, [3, 3], decision=4, base_seed=2)
+        _check(torch.equal(same_id["main_images"][0], same_id["main_images"][1]),
+               "%s gave one episode id two different results" % name)
+        other = pv.perturb_images(obs, spec, [4, 9, 3], decision=4, base_seed=2)
+        _check(not torch.equal(mixed["main_images"][0], other["main_images"][0]),
+               "%s ignored the episode id" % name)
+
+
+def test_episode_level_brightness_is_constant_over_time_and_noise_is_not() -> None:
+    obs = {"main_images": torch.full((1, 3, 8, 8), 0.5), "wrist_images": torch.full((1, 3, 8, 8), 0.5)}
+    bright = _spec("brightness")
+    shifts = {round(float(pv.perturb_images(obs, bright, [0], d)["main_images"].mean()) - 0.5, 6)
+              for d in range(20)}
+    _check(len(shifts) == 1, "an episode level brightness shift must not change between decisions")
+    noisy = _spec("gaussian_noise")
+    frames = [pv.perturb_images(obs, noisy, [0], d)["main_images"] for d in range(5)]
+    _check(all(not torch.equal(frames[0], f) for f in frames[1:]), "noise must change between decisions")
+    again = pv.perturb_images(obs, noisy, [0], 2)["main_images"]
+    _check(torch.equal(frames[2], again), "noise at one decision must repeat exactly")
+    cameras = pv.perturb_images(obs, noisy, [0], 0)
+    _check(not torch.equal(cameras["main_images"], cameras["wrist_images"]), "cameras must get different noise")
+
+
+def test_a_combined_spec_applies_every_visual_component_and_skips_scene_ones() -> None:
+    obs = _obs(2)
+    combined = {"schema": "perturbation_v1", "name": "combined", "family": "combined", "split": "seen",
+                "severity": 2, "components": [_spec("brightness"), _spec("contrast"), _spec("target_shift")]}
+    out = pv.perturb_images(obs, combined, [0, 1], decision=0, base_seed=1)
+    manual = obs["main_images"][0]
+    parts = sample.observation_params(combined, 0, 0, 1)["components"]
+    manual = pv.adjust_contrast(pv.adjust_brightness(manual, parts[0]["delta"]), parts[1]["delta"])
+    _check(torch.allclose(out["main_images"][0], manual, atol=1e-6), "combined must apply its parts in order")
+
+
+def test_values_stay_in_range_and_dtype_is_kept_for_every_visual_name() -> None:
+    obs = _obs()
+    for name, entry in ps.REGISTRY.items():
+        if entry["family"] != "visual" or entry["stage"] != "image":
+            continue
+        for split in ("seen", "unseen"):
+            for decision in (0, 12, 50):
+                out = pv.perturb_images(obs, _spec(name, split, 3), [0, 1, 2], decision, base_seed=4)
+                for key in pv.IMAGE_KEYS:
+                    _check(float(out[key].min()) >= 0.0 and float(out[key].max()) <= 1.0,
+                           "%s left [0, 1]" % name)
+                    _check(out[key].shape == obs[key].shape and out[key].dtype == torch.float32,
+                           "%s changed the shape or dtype" % name)
+
+
+def test_a_wrong_number_of_episode_ids_is_an_error() -> None:
+    try:
+        pv.perturb_images(_obs(3), _spec("brightness"), [0, 1], decision=0)
+    except ValueError:
+        return
+    raise SystemExit("a short list of episode ids was accepted")
+
+
 def main() -> None:
     test_brightness_adds_the_delta_and_clamps()
     test_contrast_matches_the_closed_form_on_a_2x2_image()
@@ -199,6 +313,14 @@ def main() -> None:
     test_the_burst_covers_exactly_its_decisions()
     test_the_patch_has_the_sampled_area_color_and_place()
     test_the_patch_stays_inside_the_image_and_input_is_unchanged()
+    test_only_the_camera_images_change()
+    test_the_input_dictionary_and_tensors_are_never_written_into()
+    test_identity_probability_zero_and_scene_specs_leave_images_equal()
+    test_a_row_depends_on_its_episode_id_and_not_on_the_batch()
+    test_episode_level_brightness_is_constant_over_time_and_noise_is_not()
+    test_a_combined_spec_applies_every_visual_component_and_skips_scene_ones()
+    test_values_stay_in_range_and_dtype_is_kept_for_every_visual_name()
+    test_a_wrong_number_of_episode_ids_is_an_error()
     print("PERTURBATION_VISUAL_PASS")
 
 
