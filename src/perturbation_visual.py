@@ -42,3 +42,21 @@ def shift_color(image: torch.Tensor, gains) -> torch.Tensor:
     """
     gains = torch.as_tensor(gains, dtype=image.dtype, device=image.device).reshape(3, 1, 1)
     return (image * gains).clamp(0.0, 1.0)
+
+
+def camera_seed(pixel_seed: int, camera_index: int) -> int:
+    """Seed for one camera on one decision. The two cameras must not receive the same noise pattern."""
+    return (int(pixel_seed) * 2 + int(camera_index)) % (2 ** 63)
+
+
+def add_gaussian_noise(image: torch.Tensor, sigma: float, seed: int) -> torch.Tensor:
+    """Add zero-mean Gaussian noise with standard deviation `sigma` on the [0, 1] scale, then clamp.
+
+    The noise comes from a private CPU generator seeded with `seed`, so the same seed gives bitwise identical
+    noise, and the global PyTorch generator, which the policy's sampling may depend on, is never used. The
+    noise is drawn in float32 and cast to the image dtype.
+    """
+    generator = torch.Generator(device="cpu")
+    generator.manual_seed(int(seed))
+    noise = torch.randn(image.shape, generator=generator, dtype=torch.float32) * sigma
+    return (image + noise.to(device=image.device, dtype=image.dtype)).clamp(0.0, 1.0)

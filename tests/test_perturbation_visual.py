@@ -106,6 +106,48 @@ def test_color_shift_identity_and_batches() -> None:
     _check(torch.equal(batch, snapshot), "color shift wrote into its input")
 
 
+def test_noise_is_bitwise_identical_for_a_fixed_seed() -> None:
+    image = torch.full((3, 16, 16), 0.5)
+    first = pv.add_gaussian_noise(image, 0.05, seed=123)
+    again = pv.add_gaussian_noise(image, 0.05, seed=123)
+    _check(torch.equal(first, again), "the same seed must give bitwise identical noise")
+    _check(not torch.equal(first, pv.add_gaussian_noise(image, 0.05, seed=124)), "a new seed must change it")
+    _check(not torch.equal(first, image), "noise must change the image")
+
+
+def test_noise_has_the_requested_spread_and_stays_in_range() -> None:
+    image = torch.full((3, 64, 64), 0.5)
+    out = pv.add_gaussian_noise(image, 0.05, seed=1)
+    spread = float((out - image).std())
+    _check(abs(spread - 0.05) < 0.005, "noise standard deviation was %.4f, not near 0.05" % spread)
+    _check(abs(float((out - image).mean())) < 0.005, "noise must have zero mean")
+    edge = pv.add_gaussian_noise(torch.ones(3, 8, 8), 0.12, seed=2)
+    _check(float(edge.max()) <= 1.0 and float(edge.min()) >= 0.0, "values left [0, 1]")
+    _check(torch.equal(pv.add_gaussian_noise(image, 0.0, seed=3), image), "sigma 0 must be the identity")
+
+
+def test_noise_leaves_the_global_generator_alone_and_keeps_dtype() -> None:
+    # The images are built before the global generator is seeded, so only the noise call is being tested.
+    image = torch.full((3, 8, 8), 0.5)
+    torch.manual_seed(7)
+    before = torch.rand(4)
+    torch.manual_seed(7)
+    pv.add_gaussian_noise(image, 0.05, seed=9)
+    _check(torch.equal(before, torch.rand(4)), "noise used the global PyTorch generator")
+    half = pv.add_gaussian_noise(image.half(), 0.05, seed=9)
+    _check(half.dtype == torch.float16, "the image dtype must be kept")
+
+
+def test_the_two_cameras_get_different_noise() -> None:
+    _check(pv.camera_seed(5, 0) != pv.camera_seed(5, 1), "the cameras must get different seeds")
+    _check(pv.camera_seed(5, 0) != pv.camera_seed(6, 0), "decisions must get different seeds")
+    image = torch.full((3, 8, 8), 0.5)
+    _check(not torch.equal(pv.add_gaussian_noise(image, 0.05, pv.camera_seed(5, 0)),
+                           pv.add_gaussian_noise(image, 0.05, pv.camera_seed(5, 1))),
+           "two cameras must not share a noise pattern")
+    _check(0 <= pv.camera_seed(2 ** 63 - 1, 1) < 2 ** 63, "a camera seed must fit a signed 64 bit seed")
+
+
 def main() -> None:
     test_brightness_adds_the_delta_and_clamps()
     test_contrast_matches_the_closed_form_on_a_2x2_image()
@@ -115,6 +157,10 @@ def main() -> None:
     test_contrast_is_per_image_in_a_batch()
     test_color_shift_scales_each_channel()
     test_color_shift_identity_and_batches()
+    test_noise_is_bitwise_identical_for_a_fixed_seed()
+    test_noise_has_the_requested_spread_and_stays_in_range()
+    test_noise_leaves_the_global_generator_alone_and_keeps_dtype()
+    test_the_two_cameras_get_different_noise()
     print("PERTURBATION_VISUAL_PASS")
 
 
