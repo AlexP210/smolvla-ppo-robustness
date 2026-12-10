@@ -148,6 +148,41 @@ def test_the_two_cameras_get_different_noise() -> None:
     _check(0 <= pv.camera_seed(2 ** 63 - 1, 1) < 2 ** 63, "a camera seed must fit a signed 64 bit seed")
 
 
+BURST = {"start_decision": 10, "burst_length": 4, "area_fraction": 0.04, "center": [0.5, 0.5],
+         "color": [1.0, 0.0, 0.0]}
+
+
+def test_the_burst_covers_exactly_its_decisions() -> None:
+    image = torch.full((3, 100, 100), 0.5)
+    on = [d for d in range(30) if not torch.equal(pv.add_distractor_burst(image, BURST, d), image)]
+    _check(on == [10, 11, 12, 13], "the burst must cover exactly decisions 10 to 13, got %r" % (on,))
+    _check([d for d in range(30) if pv.burst_is_on(BURST, d)] == on, "burst_is_on must agree with the image")
+
+
+def test_the_patch_has_the_sampled_area_color_and_place() -> None:
+    image = torch.full((3, 100, 100), 0.5)
+    out = pv.add_distractor_burst(image, BURST, 10)
+    changed = (out != image).any(dim=0)
+    _check(int(changed.sum()) == 400, "a 4 percent patch of a 100 by 100 image must cover 400 pixels")
+    _check(torch.equal(out[:, 50, 50], torch.tensor([1.0, 0.0, 0.0])), "the patch must have the sampled color")
+    _check(not changed[0, 0] and not changed[99, 99], "pixels away from the patch must be unchanged")
+    _check(torch.equal(out, pv.add_distractor_burst(image, BURST, 12)), "the patch must stay put during the burst")
+
+
+def test_the_patch_stays_inside_the_image_and_input_is_unchanged() -> None:
+    image = torch.full((3, 64, 48), 0.5)
+    snapshot = image.clone()
+    corner = dict(BURST, center=[0.0, 1.0], area_fraction=0.16)
+    out = pv.add_distractor_burst(image, corner, 10)
+    _check(torch.equal(image, snapshot), "the burst wrote into its input")
+    _check(out.shape == image.shape and out.dtype == image.dtype, "shape and dtype must be kept")
+    changed = (out != image).any(dim=0)
+    _check(int(changed.sum()) == round((0.16 * 64 * 48) ** 0.5) ** 2, "a corner patch must keep its full size")
+    batch = torch.stack([image, image])
+    both = pv.add_distractor_burst(batch, BURST, 10)
+    _check(bool((both[0] != image).any()) and bool((both[1] != image).any()), "a batch must get the patch")
+
+
 def main() -> None:
     test_brightness_adds_the_delta_and_clamps()
     test_contrast_matches_the_closed_form_on_a_2x2_image()
@@ -161,6 +196,9 @@ def main() -> None:
     test_noise_has_the_requested_spread_and_stays_in_range()
     test_noise_leaves_the_global_generator_alone_and_keeps_dtype()
     test_the_two_cameras_get_different_noise()
+    test_the_burst_covers_exactly_its_decisions()
+    test_the_patch_has_the_sampled_area_color_and_place()
+    test_the_patch_stays_inside_the_image_and_input_is_unchanged()
     print("PERTURBATION_VISUAL_PASS")
 
 
