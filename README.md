@@ -73,6 +73,10 @@ Perturbations are planned and are not implemented. The intended families are:
 
 Each family is meant to be split later into perturbations used during training ("seen") and perturbations held out for testing ("unseen"). The development contract, including which files each workstream may edit, is [docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md). Visual changes apply to the image after the LIBERO processor and before the policy resize. An initial-position change is a reset hook in the simulator worker. Neither change goes inside `src/flow_sde.py`, `src/gae.py`, or `src/ppo_step.py`.
 
+### Workstream B status
+
+The shared perturbation specification and the seeded sampler are on `feature/b-perturbation-spec` and are not merged. They describe perturbations and draw their parameters. Nothing applies them to an image or to the simulator yet, and no policy has been measured under them. Each perturbation has a seen range, the mild middle of its scale, and an unseen range, the extreme end beyond it. The details are in [docs/PERTURBATIONS.md](./docs/PERTURBATIONS.md).
+
 ## Evaluation
 
 Evaluation of the three configurations is planned. The intended protocol is:
@@ -225,6 +229,10 @@ Workstream C, beyond the seeds already on `flow-rl`:
 | `docs/REPRODUCIBLE_EVAL.md` | Separate environment and policy seeds for evaluation |
 | `src/eval_noise.py` | Reset seeds and float32 flow noise keyed by episode id |
 | `tests/test_eval_noise.py` | CPU checks that those draws ignore batch layout |
+| `src/perturbation_spec.py` | The `perturbation_v1` document, its seen and unseen ranges, validation, and the identity rule |
+| `src/perturbation_sample.py` | Seeded draws of perturbation parameters, independent of environment and policy randomness |
+| `tests/test_perturbation_spec.py`, `tests/test_perturbation_sample.py` | CPU checks for the spec and the sampler |
+| `docs/PERTURBATIONS.md` | The spec, the ranges, and the sampling keys |
 | `.github/workflows/ci.yml` | Active project CI |
 
 Planned project components, which are not in the tree yet: a perturbation framework, wiring those perturbations into the rollout, fixed evaluation scenarios, and the robustness comparison across nominal, seen, and unseen conditions. Evaluation can now pin its reset seed and its initial flow noise. The default, with those seeds unset, is still the historical path.

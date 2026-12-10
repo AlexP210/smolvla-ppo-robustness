@@ -1,0 +1,99 @@
+# Perturbation framework (Workstream B)
+
+This note describes the shared perturbation specification and the seeded sampler. They are written for the contract in [PROJECT_PLAN.md](./PROJECT_PLAN.md). Nothing here is wired into `collect_rollout` or `evaluate` yet, and nothing here has been measured on a policy. The visual and scene perturbations that use these specs are on later branches.
+
+## What is on this branch
+
+| File | Role |
+| --- | --- |
+| `src/perturbation_spec.py` | The `perturbation_v1` document: the registry of ranges, validation, load, save, and the identity rule |
+| `src/perturbation_sample.py` | Seeded draws of the parameters that one episode or one decision uses |
+| `tests/test_perturbation_spec.py` | CPU checks for the registry, validation, identity, and combined specs |
+| `tests/test_perturbation_sample.py` | CPU checks for reproducibility, ranges, probability, and temporal consistency |
+
+Neither module imports PPO, evaluation, the simulator, LeRobot, or PyTorch. They need only the standard library and NumPy. The tests run with `python tests/test_perturbation_spec.py` and `python tests/test_perturbation_sample.py`.
+
+The modules are flat files in `src/`, not a `src/perturbations/` package as the plan sketches. `scripts/check_import_closure.py` indexes only top-level files in `src/`, `scripts/`, and `tests/`, so an import from a package would be reported as an undeclared third-party dependency.
+
+## The spec
+
+```json
+{
+  "schema": "perturbation_v1",
+  "name": "brightness",
+  "family": "visual",
+  "split": "seen",
+  "severity": 2,
+  "probability": 1.0,
+  "randomness": "episode",
+  "params": {}
+}
+```
+
+The contract fields are unchanged. `family` is `visual` or `spatial`, `split` is `nominal`, `seen`, or `unseen`, and a document that names more than one split is rejected. Two fields are added, and both have defaults so a contract document still loads:
+
+- `probability` is the chance that the perturbation fires, from 0 to 1. The default is 1.
+- `randomness` is `episode` or `observation`. An episode level spec draws its magnitudes once and holds them for the whole episode. An observation level spec draws again on every decision. Only the image perturbations `brightness`, `contrast`, `color_shift`, and `gaussian_noise` can be observation level, because the others act once at reset. Gaussian noise defaults to observation level and the rest default to episode level.
+
+`params` is empty when the sampler should draw the values. A key that is present fixes that value, and it must lie in the range of its own split and severity. The contract example sets `delta` to 0.2 under `seen` at severity 2. That value is in the unseen range here, so it is rejected, and a fixed seen value is accepted only inside the seen range.
+
+A combined condition has `name` and `family` set to `combined` and a list of `components`, each an ordinary spec. Every component must use the split of the combined spec, so a combined spec cannot hold both seen and unseen parts. It adds one value to the family field, which Workstream C should expect in suite files.
+
+### Identity
+
+Severity 0 and the nominal split are both the identity, whatever the probability. `normalized(spec)` maps every identity spec to the same canonical document, so they compare equal, and the sampler returns `active: false` for them without drawing anything. A combined spec is the identity when every component is.
+
+## Seen and unseen ranges
+
+Each perturbation has one magnitude scale that starts at nominal. The seen part is the mild middle of the scale, in both directions around nominal where a direction exists. The unseen part is the extreme end beyond it. Each part has three severity bands, and the six bands form one increasing ladder, so seen 3 ends where unseen 1 begins. The seen and unseen ranges do not overlap. The reason for the split is to test whether a policy trained on mild perturbations holds up at the extreme end of the same perturbation.
+
+Lengths are in meters, angles are in degrees, and image values use the [0, 1] scale that the policy preprocessor receives. A signed parameter can go in either direction, and the table shows its absolute value. For the obstacle a smaller offset from the approach line is a stronger perturbation, so its ladder decreases. No object is shifted more than 0.10 m.
+
+| Name | Parameter | Split | Applied at | Severity 1 / 2 / 3 |
+| --- | --- | --- | --- | --- |
+| brightness | delta | seen | image | 0.02 to 0.05 / 0.05 to 0.08 / 0.08 to 0.12 |
+| brightness | delta | unseen | image | 0.12 to 0.2 / 0.2 to 0.3 / 0.3 to 0.4 |
+| contrast | delta | seen | image | 0.03 to 0.08 / 0.08 to 0.14 / 0.14 to 0.2 |
+| contrast | delta | unseen | image | 0.2 to 0.35 / 0.35 to 0.5 / 0.5 to 0.65 |
+| color_shift | spread | seen | image | 0.02 to 0.04 / 0.04 to 0.06 / 0.06 to 0.08 |
+| color_shift | spread | unseen | image | 0.08 to 0.14 / 0.14 to 0.2 / 0.2 to 0.28 |
+| gaussian_noise | sigma | seen | image | 0.005 to 0.01 / 0.01 to 0.02 / 0.02 to 0.03 |
+| gaussian_noise | sigma | unseen | image | 0.03 to 0.05 / 0.05 to 0.08 / 0.08 to 0.12 |
+| distractor_burst | area_fraction | seen | image | 0.01 to 0.02 / 0.02 to 0.03 / 0.03 to 0.05 |
+| distractor_burst | area_fraction | unseen | image | 0.05 to 0.08 / 0.08 to 0.12 / 0.12 to 0.16 |
+| distractor_burst | burst_length | seen | image | 2 to 2 / 3 to 3 / 4 to 4 |
+| distractor_burst | burst_length | unseen | image | 5 to 5 / 6 to 6 / 8 to 8 |
+| camera_pose | offset_m | seen | reset | 0.005 to 0.01 / 0.01 to 0.02 / 0.02 to 0.03 |
+| camera_pose | offset_m | unseen | reset | 0.03 to 0.04 / 0.04 to 0.05 / 0.05 to 0.06 |
+| camera_pose | yaw_deg | seen | reset | 1 to 2 / 2 to 4 / 4 to 6 |
+| camera_pose | yaw_deg | unseen | reset | 6 to 9 / 9 to 12 / 12 to 16 |
+| target_shift | distance_m | seen | reset | 0.005 to 0.015 / 0.015 to 0.025 / 0.025 to 0.04 |
+| target_shift | distance_m | unseen | reset | 0.04 to 0.06 / 0.06 to 0.08 / 0.08 to 0.1 |
+| receptacle_shift | distance_m | seen | reset | 0.005 to 0.015 / 0.015 to 0.025 / 0.025 to 0.04 |
+| receptacle_shift | distance_m | unseen | reset | 0.04 to 0.06 / 0.06 to 0.08 / 0.08 to 0.1 |
+| obstacle | lateral_offset_m | seen | reset | 0.08 to 0.1 / 0.06 to 0.08 / 0.04 to 0.06 |
+| obstacle | lateral_offset_m | unseen | reset | 0.02 to 0.04 / 0.01 to 0.02 / 0 to 0.01 |
+
+These numbers are first choices for a course project. They are not yet checked against rendered frames or against the pretrained policy. The seen ranges have to stay mild enough that the policy still succeeds sometimes, or PPO has no reward to learn from, so they may change before the severity ladder is used in a reported run.
+
+## Seeded sampling
+
+`episode_params(spec, episode_id, base_seed)` returns the parameters of one episode, and `observation_params(spec, episode_id, decision, base_seed)` returns the parameters of one decision. Both return plain dictionaries that can be written into an episode record, including the values they drew, such as the sign of a brightness change or the direction of a shift.
+
+Every draw comes from a `SeedSequence` keyed by the perturbation seed, a domain tag, a purpose tag, the name, the severity, the split, the episode id, a component index for combined specs, and for observation level draws the decision index. This gives the properties the plan asks for:
+
+- The same key gives the same values, so two checkpoints evaluated on one scenario see the same perturbation.
+- A seen draw and an unseen draw at the same severity differ, because the split is in the key.
+- The stream is independent of environment resets and policy noise. `eval_noise.py` uses domain tags 1 and 2. Perturbations use 3 for episode draws and 4 for observation draws, and no draw touches the global NumPy or PyTorch generators.
+- The episode id is the identity that `eval_noise.py` already uses, so an episode gets the same perturbation whatever the batch layout is.
+- Whether a perturbation fires has its own purpose tag, so changing the probability never changes the values a fired draw would have had. Fixing one parameter in `params` does not move the draw of the others.
+
+With episode level randomness the magnitudes are the same on every decision of an episode, which is the temporal consistency that a lighting change needs. Every observation draw also carries a `pixel_seed` that is new for each decision. The image functions on the visual branch use it for per-pixel noise, so noise changes from one decision to the next while the shape of the perturbation stays fixed.
+
+The distractor burst is an episode level perturbation. Its start decision, patch position, color, and length are drawn once per episode, and the burst covers a fixed window of consecutive decisions.
+
+## What is not done
+
+- Applying a spec to images or to the simulator. Image functions are planned for `feature/b-visual`, and the worker reset callback and scene edits for `feature/b-spatial`.
+- Any change to `src/rollout.py` or `src/evaluate.py`. That hook waits for agreement with Workstreams A and C.
+- Any measurement of how a policy behaves under these perturbations.
