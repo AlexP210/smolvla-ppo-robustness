@@ -75,7 +75,7 @@ Each family is meant to be split later into perturbations used during training (
 
 ### Workstream B status
 
-The shared perturbation specification and the seeded sampler are on `feature/b-perturbation-spec`, and the image perturbations are on `feature/b-visual`. Neither is merged. The image perturbations are brightness, contrast, color shift, Gaussian noise, and a short distractor burst. Nothing calls them from the rollout or the evaluator yet, scene perturbations are not implemented, and no policy has been measured under any of them. Each perturbation has a seen range, the mild middle of its scale, and an unseen range, the extreme end beyond it. The details are in [docs/PERTURBATIONS.md](./docs/PERTURBATIONS.md).
+The shared perturbation specification and the seeded sampler are on `feature/b-perturbation-spec`, the image perturbations are on `feature/b-visual`, and the scene perturbations are on `feature/b-spatial`. `feature/b-combined` holds the visual and scene branches together. None of them is merged into the main line. The image perturbations are brightness, contrast, color shift, Gaussian noise, and a short distractor burst. The scene perturbations move the target object, the receptacle, an obstacle, and the scene camera inside the simulator worker at reset, and they were checked once on the real simulator for LIBERO-Long task 0. Nothing calls either kind from the rollout or the evaluator yet, and no policy has been measured under any of them. Each perturbation has a seen range, the mild middle of its scale, and an unseen range, the extreme end beyond it. The details are in [docs/PERTURBATIONS.md](./docs/PERTURBATIONS.md).
 
 ## Evaluation
 
@@ -186,7 +186,7 @@ Workstream B, perturbation framework:
 
 - [x] Shared perturbation specifications (`feature/b-perturbation-spec`, not merged)
 - [x] Visual perturbations: brightness, contrast, and observation noise (`feature/b-visual`, not merged; also color shift and a distractor burst)
-- [ ] Spatial perturbations: initial object position
+- [x] Spatial perturbations: initial object position (`feature/b-spatial`, not merged; also an obstacle and a camera move)
 - [x] Reproducible perturbation sampling (`feature/b-perturbation-spec`, not merged)
 - [ ] One integration hook for training and evaluation
 
@@ -234,7 +234,9 @@ Workstream C, beyond the seeds already on `flow-rl`:
 | `tests/test_perturbation_spec.py`, `tests/test_perturbation_sample.py` | CPU checks for the spec and the sampler |
 | `src/perturbation_visual.py` | Brightness, contrast, color shift, Gaussian noise, and a distractor burst on the camera tensors, and `perturb_images` for an observation dictionary |
 | `tests/test_perturbation_visual.py` | CPU checks for those image functions |
-| `docs/PERTURBATIONS.md` | The spec, the ranges, the sampling keys, and the visual perturbations |
+| `src/perturbation_scene.py` | Target and receptacle shifts, an obstacle, and a camera move, applied to the live simulator at reset |
+| `tests/test_perturbation_scene.py` | CPU checks for those edits on a fake simulator, and for the worker reset callback in `src/env_libero.py` |
+| `docs/PERTURBATIONS.md` | The spec, the ranges, the sampling keys, the visual perturbations, and the scene perturbations |
 | `.github/workflows/ci.yml` | Active project CI |
 
 Planned project components, which are not in the tree yet: a perturbation framework, wiring those perturbations into the rollout, fixed evaluation scenarios, and the robustness comparison across nominal, seen, and unseen conditions. Evaluation can now pin its reset seed and its initial flow noise. The default, with those seeds unset, is still the historical path.

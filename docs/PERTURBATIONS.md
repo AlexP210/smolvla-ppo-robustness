@@ -1,8 +1,10 @@
 # Perturbation framework (Workstream B)
 
-This note describes the shared perturbation specification, the seeded sampler, and the image perturbations. They are written for the contract in [PROJECT_PLAN.md](./PROJECT_PLAN.md). Nothing here is wired into `collect_rollout` or `evaluate` yet, and nothing here has been measured on a policy. The scene perturbations are on a later branch.
+This note describes the shared perturbation specification, the seeded sampler, the image perturbations, and the scene perturbations. They are written for the contract in [PROJECT_PLAN.md](./PROJECT_PLAN.md). Nothing here is wired into `collect_rollout` or `evaluate` yet, and nothing here has been measured on a policy.
 
 ## What is on this branch
+
+This is the combined branch. The spec and sampler files come from `feature/b-perturbation-spec`, the image files from `feature/b-visual`, and the scene files from `feature/b-spatial`.
 
 | File | Role |
 | --- | --- |
@@ -10,8 +12,10 @@ This note describes the shared perturbation specification, the seeded sampler, a
 | `src/perturbation_sample.py` | Seeded draws of the parameters that one episode or one decision uses |
 | `tests/test_perturbation_spec.py` | CPU checks for the registry, validation, identity, and combined specs |
 | `tests/test_perturbation_sample.py` | CPU checks for reproducibility, ranges, probability, and temporal consistency |
+| `src/perturbation_visual.py`, `tests/test_perturbation_visual.py` | The image perturbations and their CPU checks |
+| `src/perturbation_scene.py`, `tests/test_perturbation_scene.py` | The scene perturbations and their CPU checks on a fake simulator |
 
-Neither module imports PPO, evaluation, the simulator, LeRobot, or PyTorch. They need only the standard library and NumPy. The tests run with `python tests/test_perturbation_spec.py` and `python tests/test_perturbation_sample.py`.
+The spec and sampler modules import no PPO, evaluation, simulator, LeRobot, or PyTorch code and need only the standard library and NumPy. The image module also uses PyTorch, and the scene module reaches the simulator only through the object it is given. The tests run with `python tests/test_perturbation_spec.py` and `python tests/test_perturbation_sample.py`.
 
 The modules are flat files in `src/`, not a `src/perturbations/` package as the plan sketches. `scripts/check_import_closure.py` indexes only top-level files in `src/`, `scripts/`, and `tests/`, so an import from a package would be reported as an undeclared third-party dependency.
 
@@ -111,8 +115,39 @@ Temporal consistency follows from the sampler. An episode level brightness, cont
 
 The tests are in `tests/test_perturbation_visual.py`. They check brightness and contrast against closed-form values on a 2 by 2 image, bitwise reproducible noise for a fixed seed and a changed pattern for a new episode id or decision, values staying in [0, 1], shapes and dtypes, and that only the two image keys change.
 
+## Scene perturbations
+
+`src/perturbation_scene.py` applies the perturbations that change the scene. They run inside the simulator worker, on the live simulation, after a stored initial state has been loaded. They never edit the task files or the scene description and they never add a body, so the task and its success check are the benchmark's own.
+
+The worker hook is in `src/env_libero.py`. The library resets by loading a stored state and then stepping the simulator with a zero action so that objects settle, and it offers no hook between the two. `install_reset_callback` wraps the call that loads the state, so the scene edit runs after the state is loaded and before the settle steps. A moved object therefore lands on the table before the policy sees the first frame. The drawn parameters are written into the worker with `set_attr("reset_params", ...)`, which `EpisodeCapWrapper` forwards to the inner environment like the initial state selector. `reset_params` is None by default, and with None and nothing edited the hook reads and changes nothing, so every existing reset is unchanged. What the hook did on the latest reset is kept in `last_reset_report`.
+
+| Perturbation | What changes |
+| --- | --- |
+| `target_shift` | The first object named by the task goal moves in the table plane by the drawn distance and direction. Its height and orientation are kept and its velocity is zeroed |
+| `receptacle_shift` | The object that owns the goal's region name, such as `basket_1` for `basket_1_contain_region`, moves the same way. A fixture without a free joint is moved through its body position instead |
+| `obstacle` | One existing free object that is not part of the task is placed on the line from the gripper to the target, a sideways distance from the line that depends on the severity. A smaller offset blocks more |
+| `camera_pose` | The `agentview` camera moves sideways and turns about the vertical axis, so it keeps its tilt |
+
+Safeguards, all checked by the tests on a fake simulator:
+
+- No object moves farther than 0.10 m, and no shifted object starts within 0.06 m of another or past 0.45 m from the table center. A blocked draw is tried again in a direction turned by a multiple of 45 degrees at the same distance, which needs no second random number. If every turn is blocked the shift is skipped and the report says so.
+- An obstacle starts at least 0.10 m from the target. It is never a task object. If no point on the line is free, it is skipped and reported.
+- The original body position of a moved fixture and the original pose of the camera are cached and restored at the start of every reset, so one episode's edit never carries into the next.
+- A nominal reset, an identity spec, a probability draw that does not fire, and the image perturbations all leave the simulator untouched.
+- A combined draw applies its scene parts in a fixed order, target, receptacle, obstacle, camera, and updates the simulator once.
+
+### What the LIBERO check showed
+
+The scene functions were run once on the real simulator, on LIBERO-Long task 0 (put both the alphabet soup and the tomato sauce in the basket), stored initial state 0, with the seen and unseen severity 3 draws from the sampler. This was a check that the edits work, and not a measurement of any policy.
+
+- A nominal reset is pixel identical when repeated, and a nominal reset after any of the perturbed resets is pixel identical to the first one, so nothing carries over.
+- The target and receptacle moved by the requested distance and the other objects stayed. The simulator stepped 20 zero actions after a perturbed reset without error.
+- The camera move changes the main image a lot, by a mean of about 23 of 255 at seen severity 3 and about 37 at unseen severity 3, and leaves the wrist image unchanged. A rendered frame at unseen severity 3 shows a turn of about 15 degrees that puts some objects near the frame edge.
+- Three things to know about the obstacle on this task. First, at callback time every object is near table height, but ketchup, orange juice, and milk rise to 0.9 to 1.05 m while settling, so the height test cannot tell which surface an object will end on. The nearest free object here is the milk, and moving it brings it down onto the table. Second, a first version that placed the obstacle 0.08 m from the can pushed the can about 0.1 m while the carton settled, which is why the clearance from the target is 0.10 m. Third, with that clearance the obstacle left the target in place at unseen severity 3 and nudged it by 3.8 cm at seen severity 3. An obstacle can therefore disturb the target slightly, and the report does not record that.
+
+Only task 0 was checked. Other tasks have other layouts, and objects that are stacked or inside a container were not examined. The ranges have not been compared against policy success.
+
 ## What is not done
 
-- Applying scene perturbations to the simulator. The worker reset callback and the scene edits are planned for `feature/b-spatial`.
-- Any change to `src/rollout.py` or `src/evaluate.py`. `perturb_images` is not called from either yet, and that hook waits for agreement with Workstreams A and C.
-- Any measurement of how a policy behaves under these perturbations, or any check of these ranges on rendered frames.
+- Any change to `src/rollout.py` or `src/evaluate.py`. `perturb_images` is not called from either, nothing calls `apply_reset_params` or sets `reset_params`, and that hook waits for agreement with Workstreams A and C.
+- Any measurement of how a policy behaves under these perturbations, or any check of the image ranges on rendered frames. The scene functions were checked once on LIBERO-Long task 0 only.

@@ -39,13 +39,18 @@ from lerobot.envs.libero import TASK_SUITE_MAX_STEPS, _make_env_fns
 from lerobot.envs.utils import preprocess_observation
 from libero.libero import benchmark as libero_benchmark
 
+try:
+    from .perturbation_scene import apply_reset_params
+except ImportError:
+    from perturbation_scene import apply_reset_params
+
 CAMERAS = ["agentview_image", "robot0_eye_in_hand_image"]
 
 
 class EpisodeCapWrapper(gym.Wrapper):
     """Enforce the time limit in the worker and forward the control attribute writes the base class drops."""
 
-    _FORWARD_ATTRS = ("init_state_id", "_reset_stride")
+    _FORWARD_ATTRS = ("init_state_id", "_reset_stride", "reset_params")
 
     def __init__(self, env, horizon):
         super().__init__(env)
@@ -71,6 +76,31 @@ class EpisodeCapWrapper(gym.Wrapper):
         return obs, rew, term, trunc, info
 
 
+def install_reset_callback(libero_env):
+    """Run the scene perturbation hook inside the worker, between the stored initial state and the settle steps.
+
+    The library resets by loading a stored state and then stepping the simulator with a zero action so that
+    objects settle. The hook belongs between those two, so a moved object lands on the table before the policy
+    sees the first frame. The library does not offer a hook there, so the call that loads the state is wrapped.
+
+    `reset_params` is a plain dictionary written into the worker with `set_attr`, or None. None is the default,
+    and with None nothing is read or changed, so every reset is the same as before this hook existed. What the
+    hook did on the latest reset is kept in `last_reset_report` so the caller can record it.
+    """
+    libero_env.reset_params = None
+    libero_env.last_reset_report = []
+    inner = libero_env._env
+    original = inner.set_init_state
+    cache = {}
+
+    def set_init_state_then_perturb(init_state):
+        obs = original(init_state)
+        libero_env.last_reset_report = apply_reset_params(inner.env, libero_env.reset_params, cache)
+        return obs
+
+    inner.set_init_state = set_init_state_then_perturb
+
+
 def make_wrapped_env(suite_name, task_id, episode_length):
     """Build one environment. Defined at module level so it can be sent to a spawned subprocess."""
     suite = libero_benchmark.get_benchmark_dict()[suite_name]()
@@ -78,7 +108,9 @@ def make_wrapped_env(suite_name, task_id, episode_length):
     fns = _make_env_fns(suite=suite, suite_name=suite_name, task_id=task_id, n_envs=1,
                         camera_names=CAMERAS, episode_length=episode_length,
                         init_states=True, gym_kwargs=cfg.gym_kwargs, control_mode="relative")
-    return EpisodeCapWrapper(fns[0](), horizon=episode_length)
+    libero_env = fns[0]()
+    install_reset_callback(libero_env)
+    return EpisodeCapWrapper(libero_env, horizon=episode_length)
 
 
 def suite_step_limit(suite_name):
