@@ -46,6 +46,9 @@ OBSTACLE_TARGET_CLEARANCE_M = 0.10
 # is tried first, then others, if the middle is taken.
 LINE_FRACTIONS = (0.5, 0.4, 0.6, 0.3, 0.7)
 
+# The scene camera that produces the main image the policy sees.
+CAMERA_NAME = "agentview"
+
 SCENE_ORDER = ("target_shift", "receptacle_shift", "obstacle", "camera_pose")
 
 
@@ -127,6 +130,10 @@ def _restore_edits(env, cache):
     for key, original in list(cache.items()):
         if key[0] == "body":
             env.sim.model.body_pos[key[1]] = original
+            restored = True
+        elif key[0] == "camera":
+            env.sim.model.cam_pos[key[1]] = original[0]
+            env.sim.model.cam_quat[key[1]] = original[1]
             restored = True
         del cache[key]
     if restored:
@@ -219,7 +226,43 @@ def _obstacle(env, part, cache):
     return _skip(part, "no clear place on the approach line", object=name)
 
 
-HANDLERS = {"target_shift": _target_shift, "receptacle_shift": _receptacle_shift, "obstacle": _obstacle}
+def quat_multiply(first, second):
+    """Product of two MuJoCo quaternions, stored as (w, x, y, z). The result turns by `second`, then `first`."""
+    w1, x1, y1, z1 = first
+    w2, x2, y2, z2 = second
+    return np.array([w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                     w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                     w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                     w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2])
+
+
+def _camera_pose(env, part, cache):
+    """Move the scene camera sideways and turn it about the vertical axis, from its original pose.
+
+    The original pose is cached the first time and the cache is restored at the start of every reset, so two
+    resets never stack their shifts. The offset is in the table plane, in the direction the draw chose, and the
+    turn is about the world vertical axis, so the camera keeps its tilt.
+    """
+    model = env.sim.model
+    camera = model.camera_name2id(CAMERA_NAME)
+    cache.setdefault(("camera", camera), (np.array(model.cam_pos[camera], dtype=float),
+                                          np.array(model.cam_quat[camera], dtype=float)))
+    original_pos, original_quat = cache[("camera", camera)]
+
+    direction = float(part["direction_rad"])
+    shift = float(part["offset_m"]) * np.array([np.cos(direction), np.sin(direction), 0.0])
+    half = np.radians(float(part["yaw_deg"])) / 2.0
+    turn = np.array([np.cos(half), 0.0, 0.0, np.sin(half)])
+    quat = quat_multiply(turn, original_quat)
+
+    model.cam_pos[camera] = original_pos + shift
+    model.cam_quat[camera] = quat / np.linalg.norm(quat)
+    return {"name": part["name"], "applied": True, "offset_m": float(part["offset_m"]),
+            "yaw_deg": float(part["yaw_deg"])}
+
+
+HANDLERS = {"target_shift": _target_shift, "receptacle_shift": _receptacle_shift, "obstacle": _obstacle,
+            "camera_pose": _camera_pose}
 
 
 def apply_reset_params(env, params, cache):

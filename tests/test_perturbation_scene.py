@@ -44,9 +44,15 @@ class FakeModel:
     def __init__(self, bodies):
         self.names = list(bodies)
         self.body_pos = np.array([bodies[name] for name in self.names], dtype=float)
+        self.cam_pos = np.array([[0.6066, 0.0, 0.96]])
+        self.cam_quat = np.array([[0.6182, 0.3432, 0.3432, 0.6182]])
 
     def body_name2id(self, name):
         return self.names.index(name)
+
+    def camera_name2id(self, name):
+        _check(name == "agentview", "the scene camera must be agentview, got %r" % (name,))
+        return 0
 
 
 class FakeSim:
@@ -307,6 +313,76 @@ def test_the_nearest_free_object_is_chosen_and_a_taken_middle_falls_back() -> No
                        np.array([0.2, 0.2]) + 0.5 * long_line), "the task object in the way must not move")
 
 
+def _camera(offset, direction, yaw):
+    return {"name": "camera_pose", "split": "unseen", "severity": 2, "active": True, "offset_m": offset,
+            "direction_rad": direction, "yaw_deg": yaw}
+
+
+def _rotate(quat, vector):
+    """Rotate a vector by a unit quaternion (w, x, y, z)."""
+    w, x, y, z = quat
+    matrix = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+                       [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+                       [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
+    return matrix @ vector
+
+
+def test_the_camera_moves_by_the_offset_and_turns_about_the_vertical_axis() -> None:
+    env = FakeEnv()
+    original_pos = env.sim.model.cam_pos[0].copy()
+    original_quat = env.sim.model.cam_quat[0].copy()
+    report = scene.apply_reset_params(env, _camera(0.04, np.pi / 2, 10.0), {})
+    _check(report[0]["applied"], "the camera move must be reported")
+    shift = env.sim.model.cam_pos[0] - original_pos
+    _check(np.allclose(shift, [0.0, 0.04, 0.0], atol=1e-12), "the camera must move by the offset in the plane")
+    quat = env.sim.model.cam_quat[0]
+    _check(abs(np.linalg.norm(quat) - 1.0) < 1e-9, "the camera quaternion must stay a unit quaternion")
+    probe = np.array([1.0, 0.0, 0.0])
+    turned = _rotate(quat, probe)
+    expected = _rotate(scene.quat_multiply([np.cos(np.radians(5)), 0, 0, np.sin(np.radians(5))],
+                                           original_quat / np.linalg.norm(original_quat)), probe)
+    _check(np.allclose(turned, expected, atol=1e-6), "the camera must turn by the yaw about the world vertical")
+    before = _rotate(original_quat / np.linalg.norm(original_quat), np.array([0.0, 0.0, 1.0]))
+    after = _rotate(quat, np.array([0.0, 0.0, 1.0]))
+    _check(abs(before[2] - after[2]) < 1e-6, "a turn about the vertical axis must keep the camera's tilt")
+
+
+def test_a_zero_camera_move_changes_nothing_and_the_next_reset_restores_it() -> None:
+    env = FakeEnv()
+    original_pos = env.sim.model.cam_pos[0].copy()
+    original_quat = env.sim.model.cam_quat[0].copy()
+    cache = {}
+    scene.apply_reset_params(env, _camera(0.0, 1.0, 0.0), cache)
+    _check(np.allclose(env.sim.model.cam_pos[0], original_pos), "a zero offset must not move the camera")
+    _check(np.allclose(env.sim.model.cam_quat[0], original_quat / np.linalg.norm(original_quat), atol=1e-9),
+           "a zero yaw must not turn the camera")
+    scene.apply_reset_params(env, _camera(0.05, 0.3, 12.0), cache)
+    _check(not np.allclose(env.sim.model.cam_pos[0], original_pos), "the camera must move")
+    scene.apply_reset_params(env, None, cache)
+    _check(np.allclose(env.sim.model.cam_pos[0], original_pos), "a nominal reset must restore the position")
+    _check(np.allclose(env.sim.model.cam_quat[0], original_quat), "a nominal reset must restore the turn")
+
+
+def test_two_camera_resets_do_not_stack_their_shifts() -> None:
+    env = FakeEnv()
+    original_pos = env.sim.model.cam_pos[0].copy()
+    cache = {}
+    scene.apply_reset_params(env, _camera(0.03, 0.0, 5.0), cache)
+    once = env.sim.model.cam_pos[0].copy()
+    scene.apply_reset_params(env, _camera(0.03, 0.0, 5.0), cache)
+    _check(np.allclose(env.sim.model.cam_pos[0], once), "a second identical reset must give the same camera")
+    _check(np.allclose(once - original_pos, [0.03, 0.0, 0.0]), "the shift must be measured from the original")
+
+
+def test_scene_parts_and_a_camera_move_combine_in_one_draw() -> None:
+    env = FakeEnv()
+    combined = {"name": "combined", "active": True,
+                "components": [_camera(0.02, 0.0, 3.0), _shift("target_shift", 0.02, 0.0)]}
+    report = scene.apply_reset_params(env, combined, {})
+    _check([entry["name"] for entry in report] == ["target_shift", "camera_pose"],
+           "the target must be shifted before the camera moves")
+
+
 def test_the_obstacle_keeps_its_distance_from_the_target() -> None:
     # The gripper starts close to the target, so the middle of the line is within 0.10 m of the target.
     env = FakeEnv(extra_poses={"mug_joint": _pose(0.3, 0.3)})
@@ -341,6 +417,10 @@ def main() -> None:
     test_an_object_on_another_surface_is_not_used()
     test_the_nearest_free_object_is_chosen_and_a_taken_middle_falls_back()
     test_the_obstacle_keeps_its_distance_from_the_target()
+    test_the_camera_moves_by_the_offset_and_turns_about_the_vertical_axis()
+    test_a_zero_camera_move_changes_nothing_and_the_next_reset_restores_it()
+    test_two_camera_resets_do_not_stack_their_shifts()
+    test_scene_parts_and_a_camera_move_combine_in_one_draw()
     print("PERTURBATION_SCENE_PASS")
 
 
