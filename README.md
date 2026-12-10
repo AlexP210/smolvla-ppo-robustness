@@ -75,7 +75,7 @@ Each family is meant to be split later into perturbations used during training (
 
 ### Workstream B status
 
-The shared perturbation specification and the seeded sampler are on `feature/b-perturbation-spec` and are not merged. They describe perturbations and draw their parameters. Nothing applies them to an image or to the simulator yet, and no policy has been measured under them. Each perturbation has a seen range, the mild middle of its scale, and an unseen range, the extreme end beyond it. The details are in [docs/PERTURBATIONS.md](./docs/PERTURBATIONS.md).
+The shared perturbation specification and the seeded sampler are on `feature/b-perturbation-spec`, and the image perturbations are on `feature/b-visual`. Neither is merged. The image perturbations are brightness, contrast, color shift, Gaussian noise, and a short distractor burst. Nothing calls them from the rollout or the evaluator yet, scene perturbations are not implemented, and no policy has been measured under any of them. Each perturbation has a seen range, the mild middle of its scale, and an unseen range, the extreme end beyond it. The details are in [docs/PERTURBATIONS.md](./docs/PERTURBATIONS.md).
 
 ## Evaluation
 
@@ -185,7 +185,7 @@ Workstream A:
 Workstream B, perturbation framework:
 
 - [x] Shared perturbation specifications (`feature/b-perturbation-spec`, not merged)
-- [ ] Visual perturbations: brightness, contrast, and observation noise
+- [x] Visual perturbations: brightness, contrast, and observation noise (`feature/b-visual`, not merged; also color shift and a distractor burst)
 - [ ] Spatial perturbations: initial object position
 - [x] Reproducible perturbation sampling (`feature/b-perturbation-spec`, not merged)
 - [ ] One integration hook for training and evaluation
@@ -232,7 +232,9 @@ Workstream C, beyond the seeds already on `flow-rl`:
 | `src/perturbation_spec.py` | The `perturbation_v1` document, its seen and unseen ranges, validation, and the identity rule |
 | `src/perturbation_sample.py` | Seeded draws of perturbation parameters, independent of environment and policy randomness |
 | `tests/test_perturbation_spec.py`, `tests/test_perturbation_sample.py` | CPU checks for the spec and the sampler |
-| `docs/PERTURBATIONS.md` | The spec, the ranges, and the sampling keys |
+| `src/perturbation_visual.py` | Brightness, contrast, color shift, Gaussian noise, and a distractor burst on the camera tensors, and `perturb_images` for an observation dictionary |
+| `tests/test_perturbation_visual.py` | CPU checks for those image functions |
+| `docs/PERTURBATIONS.md` | The spec, the ranges, the sampling keys, and the visual perturbations |
 | `.github/workflows/ci.yml` | Active project CI |
 
 Planned project components, which are not in the tree yet: a perturbation framework, wiring those perturbations into the rollout, fixed evaluation scenarios, and the robustness comparison across nominal, seen, and unseen conditions. Evaluation can now pin its reset seed and its initial flow noise. The default, with those seeds unset, is still the historical path.

@@ -1,6 +1,6 @@
 # Perturbation framework (Workstream B)
 
-This note describes the shared perturbation specification and the seeded sampler. They are written for the contract in [PROJECT_PLAN.md](./PROJECT_PLAN.md). Nothing here is wired into `collect_rollout` or `evaluate` yet, and nothing here has been measured on a policy. The visual and scene perturbations that use these specs are on later branches.
+This note describes the shared perturbation specification, the seeded sampler, and the image perturbations. They are written for the contract in [PROJECT_PLAN.md](./PROJECT_PLAN.md). Nothing here is wired into `collect_rollout` or `evaluate` yet, and nothing here has been measured on a policy. The scene perturbations are on a later branch.
 
 ## What is on this branch
 
@@ -92,8 +92,27 @@ With episode level randomness the magnitudes are the same on every decision of a
 
 The distractor burst is an episode level perturbation. Its start decision, patch position, color, and length are drawn once per episode, and the burst covers a fixed window of consecutive decisions.
 
+## Visual perturbations
+
+`src/perturbation_visual.py` applies the image perturbations. It works on the camera tensors after the LIBERO processor and before the policy preprocessor resizes them: float values on the [0, 1] scale, channel first, either one image or a batch. Every function returns a new tensor with the same shape and dtype, clamps back to [0, 1], never writes into its input, and is the identity at a parameter of zero.
+
+| Function | What it does |
+| --- | --- |
+| `adjust_brightness(image, delta)` | Adds `delta` to every value |
+| `adjust_contrast(image, delta)` | Scales each value's distance from its own image mean by `1 + delta` |
+| `shift_color(image, gains)` | Multiplies the red, green, and blue channels by one gain each. The sampler draws gains that average 1 |
+| `add_gaussian_noise(image, sigma, seed)` | Adds zero-mean noise from a private CPU generator, so the same seed gives bitwise identical noise and the global generator is not used |
+| `add_distractor_burst(image, params, decision)` | Paints one solid square patch of the sampled area, position, and color for the decisions inside the burst window |
+| `perturb_images(env_obs, spec, episode_ids, decision, base_seed)` | Applies a spec to the `main_images` and `wrist_images` of an observation dictionary and returns a new dictionary |
+
+`perturb_images` changes only those two keys. The states and the task text are left alone, and the input dictionary and tensors are not written into. Each row of the batch is perturbed from its own episode id, so an episode gets the same result whatever the other rows are. The two cameras share the spec but get different noise patterns, because the camera index is part of the noise seed. An identity spec, a probability draw that does not fire, and the scene perturbations (`camera_pose`, `target_shift`, `receptacle_shift`, `obstacle`) all return images equal to the input. The scene perturbations act inside the simulator worker, not on the image.
+
+Temporal consistency follows from the sampler. An episode level brightness, contrast, or color shift holds the same magnitude on every decision. Noise keeps its strength but its pattern changes on every decision, because each decision has its own `pixel_seed`. A distractor patch stays in place for the whole burst.
+
+The tests are in `tests/test_perturbation_visual.py`. They check brightness and contrast against closed-form values on a 2 by 2 image, bitwise reproducible noise for a fixed seed and a changed pattern for a new episode id or decision, values staying in [0, 1], shapes and dtypes, and that only the two image keys change.
+
 ## What is not done
 
-- Applying a spec to images or to the simulator. Image functions are planned for `feature/b-visual`, and the worker reset callback and scene edits for `feature/b-spatial`.
-- Any change to `src/rollout.py` or `src/evaluate.py`. That hook waits for agreement with Workstreams A and C.
-- Any measurement of how a policy behaves under these perturbations.
+- Applying scene perturbations to the simulator. The worker reset callback and the scene edits are planned for `feature/b-spatial`.
+- Any change to `src/rollout.py` or `src/evaluate.py`. `perturb_images` is not called from either yet, and that hook waits for agreement with Workstreams A and C.
+- Any measurement of how a policy behaves under these perturbations, or any check of these ranges on rendered frames.
