@@ -54,9 +54,14 @@ class FakeSim:
         self.data = FakeData(poses)
         self.model = FakeModel(bodies)
         self.forwards = 0
+        self.data.site_xpos = np.array([[0.10, 0.10, 0.70]])
 
     def forward(self):
         self.forwards += 1
+
+
+class FakeRobot:
+    eef_site_id = 0
 
 
 class FakeObject:
@@ -88,6 +93,12 @@ class FakeEnv:
         self.parsed_problem = {"goal_state": [["in", "soup_1", "basket_1_contain_region"],
                                               ["in", "sauce_1", "basket_1_contain_region"]]}
         self.obj_of_interest = ["soup_1", "sauce_1", "basket_1"]
+        self.robots = [FakeRobot()]
+
+
+def _block(lateral, side=1, **extra):
+    return dict({"name": "obstacle", "split": "unseen", "severity": 2, "active": True,
+                 "lateral_offset_m": lateral, "side": side}, **extra)
 
 
 def _shift(name, dx, dy, **extra):
@@ -238,6 +249,79 @@ def test_an_unknown_target_is_reported_not_raised() -> None:
     _check(not report[0]["applied"] and "cannot be moved" in report[0]["reason"], "an unknown object must be skipped")
 
 
+EEF = np.array([0.10, 0.10])
+SOUP = np.array([-0.10, -0.15])
+
+
+def _line_frame():
+    line = SOUP - EEF
+    return line, np.array([-line[1], line[0]]) / np.linalg.norm(line)
+
+
+def test_the_obstacle_lands_on_the_line_from_the_gripper_to_the_target() -> None:
+    env = FakeEnv(extra_poses={"mug_joint": _pose(0.2, 0.2)})
+    line, normal = _line_frame()
+    report = scene.apply_reset_params(env, _block(0.0), {})
+    placed = env.sim.data.get_joint_qpos("mug_joint")
+    _check(report[0]["applied"] and report[0]["object"] == "mug", "the free object must be the obstacle")
+    _check(np.allclose(placed[:2], EEF + 0.5 * line), "a zero offset must sit on the middle of the line")
+    _check(np.isclose(placed[2], 0.45) and np.allclose(env.sim.data.qvel["mug_joint"], 0.0),
+           "the obstacle keeps its height and loses its velocity")
+    side = FakeEnv(extra_poses={"mug_joint": _pose(0.2, 0.2)})
+    scene.apply_reset_params(side, _block(0.08, side=-1), {})
+    _check(np.allclose(side.sim.data.get_joint_qpos("mug_joint")[:2], EEF + 0.5 * line - 0.08 * normal),
+           "the offset must go to the side the draw chose")
+
+
+def test_the_obstacle_is_never_a_task_object() -> None:
+    env = FakeEnv()
+    report = scene.apply_reset_params(env, _block(0.0), {})
+    _check(not report[0]["applied"] and "no free object" in report[0]["reason"],
+           "with only task objects on the table there is nothing to use")
+    _check(np.allclose(env.sim.data.get_joint_qpos("sauce_joint")[:2], [-0.12, 0.06]), "a task object moved")
+
+
+def test_an_object_on_another_surface_is_not_used() -> None:
+    env = FakeEnv(extra_poses={"shelf_item_joint": _pose(0.2, 0.2, 0.90)})
+    report = scene.apply_reset_params(env, _block(0.0), {})
+    _check(not report[0]["applied"], "an object on a shelf must not be moved onto the table")
+    _check(np.isclose(env.sim.data.get_joint_qpos("shelf_item_joint")[2], 0.90), "its height must be kept")
+
+
+def test_the_nearest_free_object_is_chosen_and_a_taken_middle_falls_back() -> None:
+    env = FakeEnv(extra_poses={"far_joint": _pose(0.3, 0.3), "near_joint": _pose(-0.20, -0.05)})
+    line, _ = _line_frame()
+    scene.apply_reset_params(env, _block(0.0), {})
+    _check(np.allclose(env.sim.data.get_joint_qpos("near_joint")[:2], EEF + 0.5 * line),
+           "the object nearest the middle of the line must be the obstacle")
+    _check(np.allclose(env.sim.data.get_joint_qpos("far_joint")[:2], [0.3, 0.3]), "the other object must stay")
+    # A longer approach line, with a task object parked in the middle of it, so the middle is taken.
+    blocked = FakeEnv(extra_poses={"mug_joint": _pose(0.3, 0.3)})
+    blocked.sim.data.site_xpos = np.array([[0.2, 0.2, 0.70]])
+    long_line = SOUP - np.array([0.2, 0.2])
+    blocked.sim.data.set_joint_qpos("sauce_joint", _pose(*(np.array([0.2, 0.2]) + 0.5 * long_line)))
+    report = scene.apply_reset_params(blocked, _block(0.0), {})
+    _check(report[0]["applied"] and report[0]["fraction"] == 0.3,
+           "a taken middle must fall back to the next free point on the line, got %r" % (report[0],))
+    _check(np.allclose(blocked.sim.data.get_joint_qpos("sauce_joint")[:2],
+                       np.array([0.2, 0.2]) + 0.5 * long_line), "the task object in the way must not move")
+
+
+def test_the_obstacle_keeps_its_distance_from_the_target() -> None:
+    # The gripper starts close to the target, so the middle of the line is within 0.10 m of the target.
+    env = FakeEnv(extra_poses={"mug_joint": _pose(0.3, 0.3)})
+    env.sim.data.site_xpos = np.array([[-0.05, 0.0, 0.70]])
+    report = scene.apply_reset_params(env, _block(0.0), {})
+    placed = env.sim.data.get_joint_qpos("mug_joint")[:2]
+    _check(report[0]["applied"] and report[0]["fraction"] == 0.3, "a close middle must fall back to 0.3")
+    _check(np.linalg.norm(placed - SOUP) >= scene.OBSTACLE_TARGET_CLEARANCE_M, "the obstacle is too close to the target")
+    close = FakeEnv(extra_poses={"mug_joint": _pose(0.3, 0.3)})
+    close.sim.data.site_xpos = np.array([[-0.09, -0.10, 0.70]])
+    report = scene.apply_reset_params(close, _block(0.0), {})
+    _check(not report[0]["applied"] and "approach line" in report[0]["reason"],
+           "with the gripper over the target there is no point 0.10 m from it on the line")
+
+
 def main() -> None:
     test_reset_params_is_forwarded_into_the_worker()
     test_the_callback_runs_after_the_state_is_loaded_and_defaults_to_none()
@@ -252,6 +336,11 @@ def main() -> None:
     test_an_object_is_not_pushed_off_the_table()
     test_a_combined_draw_applies_scene_parts_in_order_and_ignores_image_parts()
     test_an_unknown_target_is_reported_not_raised()
+    test_the_obstacle_lands_on_the_line_from_the_gripper_to_the_target()
+    test_the_obstacle_is_never_a_task_object()
+    test_an_object_on_another_surface_is_not_used()
+    test_the_nearest_free_object_is_chosen_and_a_taken_middle_falls_back()
+    test_the_obstacle_keeps_its_distance_from_the_target()
     print("PERTURBATION_SCENE_PASS")
 
 

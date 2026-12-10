@@ -35,6 +35,16 @@ WORKSPACE_LIMIT_M = 0.45
 # A shift that lands on a neighbor is tried again in a direction turned by a multiple of 45 degrees, at the same
 # distance, so a blocked draw does not need a second random number and the result stays reproducible.
 CANDIDATE_TURNS = 8
+# An obstacle must rest on the same surface as the target, so only objects whose height is within this distance
+# of the target's height are used. Objects on a shelf or stacked on others are left where they are.
+SURFACE_TOLERANCE_M = 0.03
+# An obstacle is a whole grocery item dropped into the scene, and some of them are large. It must start at least
+# this far from the target so that it does not knock the target out of place while it settles. A rendered check
+# showed that a carton dropped 0.08 m from a can pushed the can about 0.1 m.
+OBSTACLE_TARGET_CLEARANCE_M = 0.10
+# Where along the line from the gripper to the target the obstacle goes, as a fraction of that line. The middle
+# is tried first, then others, if the middle is taken.
+LINE_FRACTIONS = (0.5, 0.4, 0.6, 0.3, 0.7)
 
 SCENE_ORDER = ("target_shift", "receptacle_shift", "obstacle", "camera_pose")
 
@@ -147,7 +157,69 @@ def _receptacle_shift(env, part, cache):
     return _shift_named(env, receptacle, part, cache)
 
 
-HANDLERS = {"target_shift": _target_shift, "receptacle_shift": _receptacle_shift}
+def _task_objects(env):
+    """Every object the task cares about, which an obstacle must never be taken from."""
+    names = set(env.obj_of_interest)
+    for goal in env.parsed_problem["goal_state"]:
+        names.update(goal[1:2])
+    return names
+
+
+def _eef_xy(env):
+    """Table plane position of the gripper. The simulator is updated first so the site position is current."""
+    env.sim.forward()
+    return np.asarray(env.sim.data.site_xpos[env.robots[0].eef_site_id][:2], dtype=float)
+
+
+def _obstacle(env, part, cache):
+    """Move one existing object onto the line from the gripper to the target.
+
+    The object is the free object on the target's surface, outside the task, that is nearest to the middle of
+    that line, so the move is as small as it can be. The surface test uses heights at the moment of the reset,
+    before the simulator settles, so it only excludes objects that the stored state places far from the target. It is placed a sideways distance `lateral_offset_m` from the
+    line, on the side the draw chose. A small offset blocks the approach and a large one only crowds it.
+    """
+    target, _ = goal_names(env)
+    if target is None or target not in env.objects_dict:
+        return _skip(part, "the task names no target to block the approach to")
+    target_xy = _object_xy(env, target)
+    target_z = float(env.sim.data.get_joint_qpos(env.objects_dict[target].joints[-1])[2])
+    protected = _task_objects(env)
+
+    eef = _eef_xy(env)
+    line = target_xy - eef
+    length = float(np.linalg.norm(line))
+    if length < 1e-6:
+        return _skip(part, "the gripper is already at the target")
+    normal = np.array([-line[1], line[0]]) / length
+
+    candidates = []
+    for name, obj in env.objects_dict.items():
+        if name in protected or not obj.joints:
+            continue
+        height = float(env.sim.data.get_joint_qpos(obj.joints[-1])[2])
+        if abs(height - target_z) <= SURFACE_TOLERANCE_M:
+            candidates.append(name)
+    if not candidates:
+        return _skip(part, "no free object on the target's surface")
+    middle = eef + 0.5 * line
+    name = min(candidates, key=lambda other: (float(np.linalg.norm(_object_xy(env, other) - middle)), other))
+
+    neighbors = _neighbor_xy(env, name)
+    for fraction in LINE_FRACTIONS:
+        goal = eef + fraction * line + part["side"] * part["lateral_offset_m"] * normal
+        if _is_clear(goal, neighbors) and np.linalg.norm(goal - target_xy) >= OBSTACLE_TARGET_CLEARANCE_M:
+            joint = env.objects_dict[name].joints[-1]
+            qpos = np.array(env.sim.data.get_joint_qpos(joint), dtype=float)
+            qpos[:2] = goal
+            env.sim.data.set_joint_qpos(joint, qpos)
+            env.sim.data.set_joint_qvel(joint, np.zeros(6))
+            return {"name": part["name"], "applied": True, "object": name, "fraction": fraction,
+                    "lateral_offset_m": float(part["lateral_offset_m"]), "to": goal.tolist()}
+    return _skip(part, "no clear place on the approach line", object=name)
+
+
+HANDLERS = {"target_shift": _target_shift, "receptacle_shift": _receptacle_shift, "obstacle": _obstacle}
 
 
 def apply_reset_params(env, params, cache):
