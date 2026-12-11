@@ -71,6 +71,34 @@ class EpisodeCapWrapper(gym.Wrapper):
         return obs, rew, term, trunc, info
 
 
+def pin_fixture_sampling(env):
+    """Make each reset's fixture placement depend on the reset seed alone, not on how many resets came before.
+
+    LIBERO appends one more joint sampler (open/close, on/off) to `object_property_initializers` on every hard
+    reset and never removes the old ones. Each of them draws from `np.random` before the placement samplers run, so
+    with the same reset seed every earlier reset shifts the draw that places the fixtures: the cabinet and wine
+    rack of libero_10 task 3, the stove of task 8 and the microwave of task 9 moved by up to about 1.4 cm from one
+    reset to the next. The stored initial states set joint positions only, so they do not undo it. Workers with
+    different histories (a trainer's, a fresh evaluation's) then score the same episode in different scenes.
+
+    The list is cut back to its length when the environment was built, before every reset, so the same number of
+    draws precedes the placement each time. LIBERO itself is left untouched; the patch is on this worker's
+    instance only.
+    """
+    control_env = env.unwrapped._env
+    bddl_env = control_env.env
+    if not hasattr(bddl_env, "object_property_initializers"):
+        return
+    keep = len(bddl_env.object_property_initializers)
+    original_reset = control_env.reset
+
+    def reset(*args, **kwargs):
+        del bddl_env.object_property_initializers[keep:]
+        return original_reset(*args, **kwargs)
+
+    control_env.reset = reset
+
+
 def make_wrapped_env(suite_name, task_id, episode_length):
     """Build one environment. Defined at module level so it can be sent to a spawned subprocess."""
     suite = libero_benchmark.get_benchmark_dict()[suite_name]()
@@ -78,7 +106,9 @@ def make_wrapped_env(suite_name, task_id, episode_length):
     fns = _make_env_fns(suite=suite, suite_name=suite_name, task_id=task_id, n_envs=1,
                         camera_names=CAMERAS, episode_length=episode_length,
                         init_states=True, gym_kwargs=cfg.gym_kwargs, control_mode="relative")
-    return EpisodeCapWrapper(fns[0](), horizon=episode_length)
+    env = fns[0]()
+    pin_fixture_sampling(env)
+    return EpisodeCapWrapper(env, horizon=episode_length)
 
 
 def suite_step_limit(suite_name):
