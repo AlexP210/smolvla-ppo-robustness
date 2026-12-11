@@ -77,6 +77,53 @@ Each family is meant to be split later into perturbations used during training (
 
 The shared perturbation specification and the seeded sampler are on `feature/b-perturbation-spec`, the image perturbations are on `feature/b-visual`, and the scene perturbations are on `feature/b-spatial`. `feature/b-combined` holds the visual and scene branches together. None of them is merged into the main line. The image perturbations are brightness, contrast, color shift, Gaussian noise, and a short distractor burst. The scene perturbations move the target object, the receptacle, an obstacle, and the scene camera inside the simulator worker at reset, and they were checked once on the real simulator for LIBERO-Long task 0. Nothing calls either kind from the rollout or the evaluator yet, and no policy has been measured under any of them. Each perturbation has a seen range, the mild middle of its scale, and an unseen range, the extreme end beyond it. The details are in [docs/PERTURBATIONS.md](./docs/PERTURBATIONS.md).
 
+### Perturbation screenshots
+
+These frames come from the real LIBERO simulator, LIBERO-Long task 0, stored initial state 0. Each image is one perturbation. The top row is the main camera and the bottom row is the wrist camera. From left to right the columns are severity 0 (nominal), seen severity 1, 2, and 3, and unseen severity 1, 2, and 3. Every frame uses the sampler's draw for episode 0 and base seed 0, so the images are reproducible. The image perturbations are applied with `perturb_images` to the nominal frame. The scene perturbations are real simulator resets with the drawn parameters. This shows that each perturbation runs and looks as intended on one task. It does not show how a policy behaves under it.
+
+**Brightness**
+
+![Brightness at severity 0 to 3, seen and unseen](./docs/images/perturbations/brightness.png)
+
+**Contrast**
+
+![Contrast at severity 0 to 3, seen and unseen](./docs/images/perturbations/contrast.png)
+
+**Color shift**
+
+![Color shift at severity 0 to 3, seen and unseen](./docs/images/perturbations/color_shift.png)
+
+**Gaussian noise**
+
+![Gaussian noise at severity 0 to 3, seen and unseen](./docs/images/perturbations/gaussian_noise.png)
+
+**Distractor burst.** Each frame is taken on a decision inside that draw's burst window, and the start decision differs between draws.
+
+![Distractor burst at severity 0 to 3, seen and unseen](./docs/images/perturbations/distractor_burst.png)
+
+**Camera pose**
+
+![Camera pose at severity 0 to 3, seen and unseen](./docs/images/perturbations/camera_pose.png)
+
+**Target shift.** The alphabet soup moves 1.3 cm at seen severity 1 and 9.2 cm at unseen severity 3.
+
+![Target shift at severity 0 to 3, seen and unseen](./docs/images/perturbations/target_shift.png)
+
+**Receptacle shift.** The basket moves 1.5 cm at seen severity 1 and 8.3 cm at unseen severity 3.
+
+![Receptacle shift at severity 0 to 3, seen and unseen](./docs/images/perturbations/receptacle_shift.png)
+
+**Obstacle.** The milk carton is the object that was placed.
+
+![Obstacle at severity 0 to 3, seen and unseen](./docs/images/perturbations/obstacle.png)
+
+What the frames show, including the weak spots:
+
+- Seen noise at severity 1 to 3 is hard to see by eye, which fits its small sigma. Unseen noise is clearly visible.
+- Unseen contrast at severity 3 and unseen brightness at severity 3 wash the scene out heavily. Whether a policy can still act on such frames is not measured.
+- The obstacle is not visible in the main camera at seen severity 1, and at seen severity 2 it sits at the very edge of the frame. It is clearly visible at seen severity 3 and at every unseen severity. I have not yet checked why the low seen levels place it out of view, so the seen obstacle may need a different range.
+- All of this is one task and one episode seed. Other tasks have other layouts.
+
 ## Evaluation
 
 Evaluation of the three configurations is planned. The intended protocol is:
