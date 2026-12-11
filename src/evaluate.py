@@ -46,7 +46,7 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
              events_path: Optional[str] = None, n_action_steps: int = 1,
              cycle: Optional[int] = None,
              env_seed: Optional[int] = None, policy_seed: Optional[int] = None,
-             episode_ids: Optional[Sequence[int]] = None) -> float:
+             episode_ids: Optional[Sequence[int]] = None, copies_per_task: int = 1) -> float:
     """Run a fixed number of episodes per task and return the pooled success rate.
 
     One episode per task runs in each batch, so the batch index and the task together identify an episode. Every
@@ -62,6 +62,12 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
     global noise draw are the historical ones, including their dependence on the batch width. Set them and each
     episode id gets its own reset seed and its own standard-normal flow noise, neither of which depends on the
     other ids in the batch. The integration itself is still the deterministic Euler step.
+
+    `copies_per_task` runs N copies of each task side by side, laid out contiguously in `ve` (task 0's copies,
+    then task 1's). Batch b, copy j is episode e = b*N + j of its task: it starts from initial state e % 50 and is
+    recorded with `batch` = e and `task_idx` = its task's position, so the records, and the completeness gate that
+    reads them, look exactly as if one copy had run N times as many batches. With `policy_seed`, the flow noise is
+    keyed on (episode id, e, decision), so it does not depend on N either. N = 1 is the previous behaviour.
 
     `horizon` counts ENVIRONMENT STEPS, the same unit the episode cap uses, and so does the recorded success step.
     That has to be said because the loop below is over decisions, and each decision executes several environment
@@ -80,8 +86,18 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
     # Offset so that evaluation episodes never draw the same seeds as collection does. The value is arbitrary;
     # only its being fixed and far from zero matters.
     eval_seed_base = seed + 7000
-    successes = np.zeros(len(tasks), dtype=np.int64)
-    attempts = np.zeros(len(tasks), dtype=np.int64)
+    copies = int(copies_per_task)
+    if copies < 1 or n_envs % copies:
+        raise ValueError("copies_per_task %d does not divide the %d environments" % (copies, n_envs))
+    if episodes_per_task % copies:
+        raise ValueError("episodes_per_task %d is not a multiple of copies_per_task %d"
+                         % (episodes_per_task, copies))
+    if copies > 1 and env_seed is not None:
+        raise ValueError("copies_per_task > 1 is not supported with env_seed, which pins each episode id to one "
+                         "initial state; leave env_seed unset")
+    n_tasks = n_envs // copies
+    successes = np.zeros(n_tasks, dtype=np.int64)
+    attempts = np.zeros(n_tasks, dtype=np.int64)
 
     pinned = env_seed is not None or policy_seed is not None
     ids = resolve_episode_ids(episode_ids, n_envs) if pinned else None
@@ -93,9 +109,13 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
                                                  n_decisions * steps_per_decision), flush=True)
 
     try:
-        for batch in range(episodes_per_task):
+        for batch in range(episodes_per_task // copies):
+            # The episode each environment runs in this batch. With one copy per task it is the batch index.
+            episode = [batch * copies + (i % copies) for i in range(n_envs)]
             if env_seed is None:
-                set_initial_states(ve, "eval", n_envs, per_task=1, eval_batch=batch, n_init_states=N_INIT_STATES)
+                # per_task lays copies of one task over consecutive initial states: (batch*N + i % N) % 50.
+                set_initial_states(ve, "eval", n_envs, per_task=copies, eval_batch=batch,
+                                   n_init_states=N_INIT_STATES)
                 reset_seeds = [eval_seed_base + batch * n_envs + i for i in range(n_envs)]
             else:
                 # One initial state per episode id. The previous rule gave every worker in a batch the same
@@ -112,11 +132,18 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
             for t in range(n_decisions):
                 obs = adapt_observation(raw, env_pre, task_prompts)
                 noise = None
-                if policy_seed is not None:
+                if policy_seed is not None and copies == 1:
                     noise = initial_flow_noise(
                         policy_seed, ids, t,
                         int(model.lerobot_cfg.chunk_size), int(model.lerobot_cfg.max_action_dim),
                         batch=batch, device=device)
+                elif policy_seed is not None:
+                    # Row by row, each keyed on its own episode. A row does not depend on the others, so this
+                    # equals the batched draw above whenever the episodes coincide.
+                    noise = torch.cat([initial_flow_noise(
+                        policy_seed, [ids[i]], t,
+                        int(model.lerobot_cfg.chunk_size), int(model.lerobot_cfg.max_action_dim),
+                        batch=episode[i], device=device) for i in range(n_envs)], dim=0)
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
                     sampled = model.sample_actions(obs, mode="eval", noise=noise)
                 for k in range(steps_per_decision):
@@ -134,15 +161,15 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
                     break
 
             for i in range(n_envs):
-                successes[i] += int(solved[i])
-                attempts[i] += 1
+                successes[i // copies] += int(solved[i])
+                attempts[i // copies] += 1
             if events_path:
                 os.makedirs(os.path.dirname(events_path) or ".", exist_ok=True)
                 with open(events_path, "a") as fh:
                     for i in range(n_envs):
                         record = {
                             "cycle": None if cycle is None else int(cycle),
-                            "task_idx": int(i), "batch": int(batch), "env": int(i),
+                            "task_idx": int(i // copies), "batch": int(episode[i]), "env": int(i),
                             "seed": int(reset_seeds[i]),
                             "success": bool(solved[i]), "succ_step": int(success_step[i]),
                         }
@@ -161,5 +188,5 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
         if was_training:
             model.train()
 
-    rates = [successes[i] / max(1, attempts[i]) for i in range(len(tasks))]
+    rates = [successes[i] / max(1, attempts[i]) for i in range(n_tasks)]
     return float(sum(rates) / len(rates))

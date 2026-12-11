@@ -28,6 +28,7 @@ shorter horizon costs nothing and needs no second run.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import sys
@@ -47,6 +48,7 @@ from env_libero import build_env, get_task_prompts  # noqa: E402
 from env_processors import make_processors  # noqa: E402
 from evaluate import evaluate  # noqa: E402
 from model_setup import build_model  # noqa: E402
+from perturbations import FAMILY_IDS, SEVERITY_ONE, parse_severity_args  # noqa: E402
 from train_flow_rl import (ADAPTER_ALPHA_DEFAULT, ADAPTER_RANK_DEFAULT,  # noqa: E402
                            check_regime_args, check_task_args, parse_tasks)
 
@@ -93,6 +95,18 @@ def parse_args(argv=None):
                         "the horizon")
     p.add_argument("--events_name", default="events_eval.jsonl",
                    help="file the per episode records are appended to, inside the output directory")
+
+    p.add_argument("--parallel", type=int, default=1,
+                   help="copies of each task run side by side; --episodes must be a multiple. Episode e of a task "
+                        "still starts from initial state e %% 50 and, with --policy_seed, draws the same noise, "
+                        "whatever this is")
+    p.add_argument("--perturb", action="append", default=[], metavar="NAME=SEVERITY",
+                   help="apply a perturbation at a severity in its range, [-1, 1] for brightness, light_temperature, "
+                        "camera_pose, object_mass, object_friction, joint_damping and [0, 1] for the rest; repeat "
+                        "for several. Names: "
+                        + ", ".join(sorted(FAMILY_IDS)))
+    p.add_argument("--perturbation_seed", type=int, default=0,
+                   help="seed of the per episode perturbation draws (object colour direction, object position shift, paraphrase)")
     return p.parse_args(argv)
 
 
@@ -183,6 +197,16 @@ def main(argv=None):
             "--horizon %d is not a length any episode could run for, so every rate under it would be zero by "
             "construction. Use at least 1." % args.horizon)
     check_regime_args(args)
+    if args.parallel < 1 or args.episodes % args.parallel:
+        raise SystemExit("--parallel %d must be at least 1 and divide --episodes %d"
+                         % (args.parallel, args.episodes))
+    if args.parallel > 1 and args.env_seed is not None:
+        raise SystemExit("--parallel above 1 cannot be combined with --env_seed, which pins each environment to "
+                         "one initial state for every batch")
+    try:
+        severities = parse_severity_args(args.perturb)
+    except ValueError as exc:
+        raise SystemExit("--perturb: %s" % exc)
     # Read here rather than where they are used, which is after every episode has run. An argument that will be
     # refused should be refused before the work, not after it, and the reading is what refuses it.
     budgets = parse_budgets(args.budgets, args.horizon)
@@ -195,8 +219,10 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("  [device] %s" % ("cuda" if device.type == "cuda" else
                              "cpu, no CUDA device was visible; this will be very slow"), flush=True)
-    tasks = parse_tasks(args.tasks)
-    check_task_args(tasks)
+    distinct = parse_tasks(args.tasks)
+    check_task_args(distinct)
+    # Copies of a task sit next to each other, which is the layout evaluate() reads copies_per_task against.
+    tasks = [t for t in distinct for _ in range(args.parallel)]
 
     cfg = SmolVLAConfig(
         model_path=args.base_policy,
@@ -223,9 +249,21 @@ def main(argv=None):
         print("  [checkpoint] %s at step %d, %d tensors changed on load" % (label, step, changed), flush=True)
         check_matches_the_run(args, produced_under)
 
-    ve, _task_of, _init_obs, suite_limit = build_env(tasks, args.horizon, args.seed)
+    # Without --perturb no wrapper is built at all, so the environment is exactly the unperturbed one.
+    perturbation = None
+    if args.perturb:
+        perturbation = {"severities": severities, "seed": args.perturbation_seed, "split": "eval"}
+        with open(os.path.join(args.output_dir, "perturbation.json"), "w") as fh:
+            json.dump({"severities": severities, "perturbation_seed": args.perturbation_seed, "split": "eval",
+                       "severity_one": {k: SEVERITY_ONE[k] for k in severities}}, fh, indent=2)
+        print("  [perturbation] %s, seed %d" % (severities or "all severities zero (identity)",
+                                                 args.perturbation_seed), flush=True)
+    ve, _task_of, _init_obs, suite_limit = build_env(tasks, args.horizon, args.seed, perturbation=perturbation)
     env_pre, env_post = make_processors(tasks[0][0], model.lerobot_cfg)
     prompts = get_task_prompts(ve)
+    if "language" in severities:
+        for (suite, tid), prompt in sorted(set(zip(tasks, prompts))):
+            print("  [perturbation] %s:%d instruction: %s" % (suite, tid, prompt), flush=True)
     print("  [env] %d workers, horizon %d, suite limit %s"
           % (ve.num_envs, args.horizon, suite_limit if suite_limit else "unknown"), flush=True)
     if suite_limit and args.horizon < suite_limit:
@@ -236,14 +274,21 @@ def main(argv=None):
     # checkpoint's episodes to the same file leaves two readable groups rather than one silently merged one.
     events_path = os.path.join(args.output_dir, args.events_name)
     try:
+        # With a policy seed and no env seed, the noise is keyed on each environment's task index, so a task draws
+        # the same noise whatever else is in --tasks and wherever it is listed. For libero_10:0..9 in order this
+        # is the environment index, as before.
+        episode_ids = None
+        if args.policy_seed is not None and args.env_seed is None:
+            episode_ids = [tid for _suite, tid in tasks]
         evaluate(model, ve, env_pre, env_post, prompts, tasks,
                  episodes_per_task=args.episodes, seed=args.seed, horizon=args.horizon,
                  device=device, events_path=events_path, n_action_steps=args.action_steps,
-                 cycle=step, env_seed=args.env_seed, policy_seed=args.policy_seed)
+                 cycle=step, env_seed=args.env_seed, policy_seed=args.policy_seed,
+                 episode_ids=episode_ids, copies_per_task=args.parallel)
     finally:
         ve.close()
 
-    reading = EvalReading(events_path, list(range(len(tasks))), args.episodes, cycle=step)
+    reading = EvalReading(events_path, list(range(len(distinct))), args.episodes, cycle=step)
     if not gate({label: reading}):
         return 1
 

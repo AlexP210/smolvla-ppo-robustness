@@ -20,7 +20,7 @@ The planned comparison is three configurations on LIBERO: pretrained `HuggingFac
 ## What not to change
 
 - Do not edit `src/flow_sde.py`, `src/gae.py`, `src/ppo_step.py`, `src/reference_ops.py`, `src/value_head.py`, or `src/action_model.py` to satisfy Ruff, formatting, or CI. Those files are the upstream PPO definition, and several are derivative works of RLinf and LeRobot. Keep their copyright headers and `NOTICE`.
-- Do not add perturbations inside those files. A future perturbation belongs on the observation path in `src/rollout.py`, before the policy preprocessor.
+- Do not add perturbations inside those files. Perturbations live in `src/perturbations.py`: one `PerturbationWrapper`, applied inside each environment worker by `src/env_libero.py` when `build_env` is given a `perturbation` argument. With none, no wrapper is built. Visual, dynamics and task perturbations all go there, since dynamics and render edits need the worker's MuJoCo model.
 - Do not load `lerobot/smolvla_libero` or `lerobot/smolvla_base` into this trainer. The accepted checkpoint is `HuggingFaceVLA/smolvla_libero` (image keys `observation.images.image` and `observation.images.image2`, state 8, action 7).
 - Do not install this stack into the LeRobot 0.7.1 conda env named `lerobot`. Use the separate env `smolvla-flow-rl` (Python 3.10). Leave `requirements.txt` and `environment.yml` pins as upstream wrote them until a dependency change is an explicit task.
 - Do not register a second PPO implementation beside this one.

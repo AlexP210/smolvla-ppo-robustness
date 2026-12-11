@@ -15,11 +15,22 @@
 # Usage:
 #   bash scripts/run_evaluation.sh --checkpoint <run>/step_000020.pt --base_policy <policy dir> \
 #       --output_dir <dir> [--tasks ...] [--episodes N] [--horizon N] [--seed N] [--policy_seed N] \
-#       [--denoise_steps N] [--action_steps N] [--regime R] [-- <extra eval_cli flags>]
+#       [--denoise_steps N] [--action_steps N] [--regime R] [--gpu 0|1] [-- <extra eval_cli flags>]
 #
 # --checkpoint base scores the pretrained policy instead (eval_cli --base_only): the model is built under --regime
 # with zero-initialised adapters, so it acts exactly as the pretrained policy, and records are labelled cycle 0.
 # Give it the same --regime, --denoise_steps and --action_steps as the run it will be compared with.
+#
+# --parallel N runs N copies of each task side by side (N must divide --episodes): the same initial states and the
+# same flow noise as N = 1, in fewer batches. --perturb NAME=SEVERITY (repeatable) applies a perturbation from
+# src/perturbations.py, seeded by --perturbation_seed (default 0). Without --perturb the environment is the
+# unperturbed one.
+#
+# --gpu N puts both the policy and the simulators' rendering on physical GPU N (as nvidia-smi numbers it). Without
+# it, CUDA_VISIBLE_DEVICES and MUJOCO_EGL_DEVICE_ID are taken from the caller's environment. On the two-GPU lab
+# machine EGL lists the GPUs in the opposite order to CUDA, so the same number for both renders on the other card;
+# --gpu lists both cards, the chosen one first, and gives EGL the other index (robosuite requires the EGL id to
+# appear in CUDA_VISIBLE_DEVICES).
 set -eu
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -34,9 +45,13 @@ POLICY_SEED=0
 DENOISE_STEPS=10
 ACTION_STEPS=1
 REGIME="expert_full_vlm_lora"
+PARALLEL=1
+PERTURBATION_SEED=0
+PERTURB=()
 EXTRA=()
+GPU=
 
-usage () { sed -n '5,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage () { awk 'NR >= 5 && !/^#/ {exit} NR >= 5 {sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]}"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,6 +66,10 @@ while [ $# -gt 0 ]; do
     --denoise_steps) DENOISE_STEPS="$2"; shift 2 ;;
     --action_steps)  ACTION_STEPS="$2"; shift 2 ;;
     --regime)        REGIME="$2"; shift 2 ;;
+    --parallel)      PARALLEL="$2"; shift 2 ;;
+    --perturb)       PERTURB+=(--perturb "$2"); shift 2 ;;
+    --perturbation_seed) PERTURBATION_SEED="$2"; shift 2 ;;
+    --gpu)           GPU="$2"; shift 2 ;;
     --env_seed)      echo "run_evaluation.sh: --env_seed is not supported here; it repeats one initial state per env" \
                           "for every batch. Call src/eval_cli.py directly if you really want it." >&2; exit 2 ;;
     -h|--help)       usage; exit 0 ;;
@@ -71,6 +90,12 @@ fi
 
 # Same headless settings as scripts/launch.sh: hardware EGL on the first visible GPU, and an allocator that does
 # not fragment over a long evaluation. Each is overridable from the caller's environment.
+case "$GPU" in
+  "") ;;
+  0) export CUDA_VISIBLE_DEVICES=0,1 MUJOCO_EGL_DEVICE_ID=1 ;;
+  1) export CUDA_VISIBLE_DEVICES=1,0 MUJOCO_EGL_DEVICE_ID=0 ;;
+  *) echo "run_evaluation.sh: --gpu must be 0 or 1" >&2; exit 2 ;;
+esac
 export MUJOCO_GL=${MUJOCO_GL:-egl}
 export PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-egl}
 _egl_device=0
@@ -99,6 +124,9 @@ cmd=("$PY" "$ROOT/src/eval_cli.py"
      --denoise_steps "$DENOISE_STEPS"
      --action_steps "$ACTION_STEPS"
      --regime "$REGIME"
+     --parallel "$PARALLEL"
+     --perturbation_seed "$PERTURBATION_SEED"
+     ${PERTURB[@]+"${PERTURB[@]}"}
      ${EXTRA[@]+"${EXTRA[@]}"})
 
 # Recorded next to the results so two output directories can be checked for matching settings.

@@ -37,6 +37,11 @@ import numpy as np
 from lerobot.envs.configs import LiberoEnv as LiberoEnvConfig
 from lerobot.envs.libero import TASK_SUITE_MAX_STEPS, _make_env_fns
 from lerobot.envs.utils import preprocess_observation
+
+try:
+    from .perturbations import PerturbationWrapper
+except ImportError:
+    from perturbations import PerturbationWrapper
 from libero.libero import benchmark as libero_benchmark
 
 CAMERAS = ["agentview_image", "robot0_eye_in_hand_image"]
@@ -71,14 +76,22 @@ class EpisodeCapWrapper(gym.Wrapper):
         return obs, rew, term, trunc, info
 
 
-def make_wrapped_env(suite_name, task_id, episode_length):
-    """Build one environment. Defined at module level so it can be sent to a spawned subprocess."""
+def make_wrapped_env(suite_name, task_id, episode_length, perturbation=None):
+    """Build one environment. Defined at module level so it can be sent to a spawned subprocess.
+
+    `perturbation` is None for the plain environment, exactly as before. Otherwise it is the keyword arguments of
+    `PerturbationWrapper` (severities, seed, split), and the wrapper sits between LeRobot's environment and the
+    episode cap, inside this worker, where the simulator it edits lives.
+    """
     suite = libero_benchmark.get_benchmark_dict()[suite_name]()
     cfg = LiberoEnvConfig(task=suite_name)
     fns = _make_env_fns(suite=suite, suite_name=suite_name, task_id=task_id, n_envs=1,
                         camera_names=CAMERAS, episode_length=episode_length,
                         init_states=True, gym_kwargs=cfg.gym_kwargs, control_mode="relative")
-    return EpisodeCapWrapper(fns[0](), horizon=episode_length)
+    env = fns[0]()
+    if perturbation is not None:
+        env = PerturbationWrapper(env, suite_name=suite_name, task_id=task_id, **perturbation)
+    return EpisodeCapWrapper(env, horizon=episode_length)
 
 
 def suite_step_limit(suite_name):
@@ -91,13 +104,14 @@ def suite_step_limit(suite_name):
     return int(TASK_SUITE_MAX_STEPS.get(suite_name, 0)) or None
 
 
-def build_env(tasks, episode_length, seed):
+def build_env(tasks, episode_length, seed, perturbation=None):
     """Create one subprocess per task.
 
     `tasks` is a sequence of suite name and task index pairs. Returns the vector environment, the task index of
     each slot, the first observation, and the step limit the task suite defines for the first task's suite.
+    `perturbation` is passed to every worker; see `make_wrapped_env`. None, the default, is the plain environment.
     """
-    fns = [functools.partial(make_wrapped_env, sn, tid, episode_length) for sn, tid in tasks]
+    fns = [functools.partial(make_wrapped_env, sn, tid, episode_length, perturbation) for sn, tid in tasks]
     ve = gym.vector.AsyncVectorEnv(fns, context="spawn", autoreset_mode=gym.vector.AutoresetMode.SAME_STEP)
     obs, _ = ve.reset(seed=[seed + i for i in range(len(fns))])
     return ve, np.arange(len(tasks)), obs, suite_step_limit(tasks[0][0])
