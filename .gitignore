@@ -10,6 +10,7 @@ __pycache__/
 *.onnx
 *.onnx_data
 *.png
+!docs/figures/*.png
 *.mp4
 *.gif
 *.jsonl

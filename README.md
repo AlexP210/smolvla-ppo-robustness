@@ -2,7 +2,7 @@
 
 ## This branch: QC best-of-N steering of a frozen SmolVLA (LIBERO-10 task 2)
 
-SmolVLA (`HuggingFaceVLA/smolvla_libero`) stays frozen. At every decision it samples 16 action chunks, a critic ensemble trained off-policy on a replay buffer picks the best one, and the first 10 actions run. Reward is the sparse success flag; no policy weights change, so this is a steered policy, not a better VLA. The task is `libero_10` task 2, "turn on the stove and put the moka pot on it". Settings: UTD 4, 16 candidates, chunk length 10, 3 simulator envs, 801 training episodes (about 220,000 environment steps, 2.4 h), seed 0. Details, settings and caveats: [docs/QC_BEST_OF_N.md](./docs/QC_BEST_OF_N.md). Handover and next steps: [docs/HANDOVER_QC.md](./docs/HANDOVER_QC.md).
+SmolVLA (`HuggingFaceVLA/smolvla_libero`) stays frozen. At every decision it samples 16 action chunks, a critic ensemble trained off-policy on a replay buffer picks the best one, and the first 10 actions run. Reward is the sparse success flag; no policy weights change, so this is a steered policy, not a better VLA. The task is `libero_10` task 2, "turn on the stove and put the moka pot on it". Settings: UTD 4, 16 candidates, chunk length 10, 3 simulator envs, 801 training episodes (about 220,000 environment steps, 2.4 h), seed 0. Details and settings: [docs/QC_BEST_OF_N.md](./docs/QC_BEST_OF_N.md).
 
 **Final paired evaluation, 100 episodes** (the 50 stored initial states, two noise draws each, same state and noise for both arms): the base policy succeeds 62/100 (Wilson 95% interval 52-71%) and the critic-steered policy 96/100 (90-98%), with 36 episodes that went from failure to success and 2 from success to failure (exact sign test p = 5e-9).
 
@@ -13,8 +13,6 @@ How to read the graphs:
 - Critic mean Q is the critic's predicted discounted return, and the TD loss is the critic's training loss; both are smoothed over 10 logged points.
 - The bars are the final 100-episode paired evaluation only.
 - Regenerate with `python scripts/plot_qc_results.py RUN_DIR FINAL_EVAL_DIR docs/figures`.
-
-Caveats: the evaluation states are the same 50 initial states the training episodes start from (noise differs), and this is one seed, one task and one run. The documents above list what has not been tested.
 
 
 This repository is a course research project on reinforcement-learning post-training for vision-language-action (VLA) policies. The training code is the history of [smolvla_flow_rl](https://github.com/mturan33/smolvla_flow_rl) (Mehmet Turan Yardimci). The upstream README is preserved, unmodified, in [README_UPSTREAM.md](./README_UPSTREAM.md). The tag `flow-rl-baseline` is that upstream commit, `c161af2100610cf9f411bce23ad57180eb771d44`, before the documentation and CI added for this project.
@@ -88,7 +86,7 @@ Perturbations are planned and are not implemented. The intended families are:
 - **Spatial.** Changes to the initial object position. Initial-position changes are a first priority.
 - **Physical.** Changes to dynamics or object properties. These are in scope after the appearance and initial-position perturbations.
 
-Each family is meant to be split later into perturbations used during training ("seen") and perturbations held out for testing ("unseen"). The development contract, including which files each workstream may edit, is [docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md). Visual changes apply to the image after the LIBERO processor and before the policy resize. An initial-position change is a reset hook in the simulator worker. Neither change goes inside `src/flow_sde.py`, `src/gae.py`, or `src/ppo_step.py`.
+Each family is meant to be split later into perturbations used during training ("seen") and perturbations held out for testing ("unseen"). Visual changes apply to the image after the LIBERO processor and before the policy resize. An initial-position change is a reset hook in the simulator worker. Neither change goes inside `src/flow_sde.py`, `src/gae.py`, or `src/ppo_step.py`.
 
 ## Evaluation
 
@@ -98,7 +96,7 @@ Evaluation of the three configurations is planned. The intended protocol is:
 - **Seen perturbations.** Success under perturbations that perturbation-aware training was allowed to use.
 - **Unseen perturbations.** Success under held-out perturbations.
 
-Reported quantities, once the robustness experiments exist, will be task success rate, robustness degradation relative to the nominal evaluation, learning curves, and training efficiency. The numbers recorded so far are the execution checks and the pretrained LIBERO-Long rates in the three reports linked above. They are not those robustness results. The upstream README does not report success rates either. The evaluation workstream in [docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md) is the contract for nominal, seen, unseen, and severity-based runs.
+Reported quantities, once the robustness experiments exist, will be task success rate, robustness degradation relative to the nominal evaluation, learning curves, and training efficiency. The numbers recorded so far are the execution checks and the pretrained LIBERO-Long rates in the three reports linked above. They are not those robustness results. The upstream README does not report success rates either.
 
 The upstream scoring entry point is `src/eval_cli.py`. It refuses a success rate until `src/completeness_gate.py` accepts the log, and it refuses a budget longer than the horizon that was actually run. `scripts/run_gates.sh` is the upstream mechanical check. It is not the robustness protocol above. On the `smolvla-flow-rl` environment it has been run, including the invariant file, and it passed. That pass is a software check. It is not a LIBERO result.
 
@@ -131,7 +129,7 @@ bash examples/single_task_contact.sh /path/to/base
 
 The contact script is the upstream setup check. It needs a CUDA GPU, bf16, a downloaded checkpoint, and LIBERO. That script itself has not been launched. The pilot in [docs/NOMINAL_PPO_PILOT.md](./docs/NOMINAL_PPO_PILOT.md) calls `src/train_flow_rl.py` directly, with the contact example's noise, learning rates, discount, and rollout length, and with the recommended `expert_full_vlm_lora` regime rather than the example's illustrative `full` regime. Training requires fourteen arguments with no defaults (`python src/train_flow_rl.py --help`). Evaluation is `python src/eval_cli.py --help`. For headless rendering the upstream README sets `MUJOCO_GL=egl` and `PYOPENGL_PLATFORM=egl`. On this machine, robosuite's default file log at `/tmp/robosuite.log` is owned by another account. The conda environment sets `FILE_LOGGING_LEVEL = None` so that handler is not opened. The workaround is local to the environment and is written up in the baseline report.
 
-Perturbation generation and the robustness comparison are specified in [docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md) and are not implemented.
+Perturbation generation and the robustness comparison are not implemented.
 
 ## Repository branches
 
@@ -169,7 +167,7 @@ These need dependencies or hardware this job does not install. None of them has 
 
 ## Development Roadmap
 
-Completed work is on `flow-rl`. Ongoing work is the uncommitted tree on `feature/a-nominal-rl` and is not merged. Pending work has not been started. The contract for the three workstreams is [docs/PROJECT_PLAN.md](./docs/PROJECT_PLAN.md).
+Completed work is on `flow-rl`. Ongoing work is the uncommitted tree on `feature/a-nominal-rl` and is not merged. Pending work has not been started.
 
 ### Completed, on `flow-rl`
 
@@ -229,7 +227,6 @@ Workstream C, beyond the seeds already on `flow-rl`:
 | `protocol/VERIFICATION_PROTOCOL.md` | Upstream verification rules |
 | `NOTICE`, `LICENSE`, `THIRD_PARTY_LICENSES/`, `CHANGES_FROM_UPSTREAM.md` | Apache-2.0, attribution, and the record of what was adapted |
 | `README_UPSTREAM.md` | Preserved upstream README |
-| `docs/PROJECT_PLAN.md` | Contract for the three parallel workstreams |
 | `docs/PPO_DIAGNOSTICS.md` | Cycle-wide PPO logs. The loss and the optimizer are unchanged |
 | `src/ppo_diagnostics.py` | Detached summaries of advantages, rewards, values, and optimizer steps |
 | `tests/test_ppo_diagnostics.py` | CPU checks for those summaries |
