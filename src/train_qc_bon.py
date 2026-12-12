@@ -31,6 +31,7 @@ from qc_buffer import ReplayBuffer, fold_chunk, mc_returns  # noqa: E402
 from qc_critic import QCritic  # noqa: E402
 from qc_eval import (build_frozen_model, run_eval, set_egl_device_from_cuda_visible,  # noqa: E402
                      step_chunk, summarize)
+from init_states import parse_states, restrict_train_states  # noqa: E402
 from qc_sampler import chosen_chunk, sample_candidates  # noqa: E402
 from qc_wandb import WandbLogger, add_wandb_args  # noqa: E402
 
@@ -69,6 +70,10 @@ def parse_args(argv=None):
     p.add_argument("--log_every", type=int, default=20, help="decisions between training log lines")
     p.add_argument("--ckpt_every_min", type=float, default=20.0)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--train_states", default=None,
+                   help="initial states to train on, e.g. '0-9,20-49'; default all 50")
+    p.add_argument("--eval_states", default=None,
+                   help="initial states for the periodic eval (episode i uses states[i %% len]); default all 50")
     add_wandb_args(p)
     args = p.parse_args(argv)
     if args.chunk_h < 1 or args.n_candidates < 1 or args.num_envs < 1:
@@ -77,6 +82,11 @@ def parse_args(argv=None):
         raise SystemExit("--epsilon must lie in [0, 1]")
     if args.utd < 0:
         raise SystemExit("--utd must be non-negative")
+    try:
+        args.train_states_list = parse_states(args.train_states)
+        args.eval_states_list = parse_states(args.eval_states)
+    except ValueError as exc:
+        raise SystemExit("--train_states/--eval_states: %s" % exc)
     return args
 
 
@@ -128,7 +138,14 @@ def _run(args, wb) -> int:
     ve, _, raw, _ = build_env(tasks, args.episode_length, args.seed)
     env_pre, env_post = make_processors(args.suite, model.lerobot_cfg)
     prompts = get_task_prompts(ve)
-    set_initial_states(ve, "train", n_envs, per_task=1, eval_batch=0, n_init_states=n_envs)
+    full_tables = ve.get_attr("_init_states") if args.train_states_list else None
+
+    def set_train_states():
+        if args.train_states_list:
+            restrict_train_states(ve, full_tables, args.train_states_list)
+        set_initial_states(ve, "train", n_envs, per_task=1, eval_batch=0, n_init_states=n_envs)
+
+    set_train_states()
 
     metrics_path = os.path.join(args.output_dir, "metrics.jsonl")
     critic_path = os.path.join(args.output_dir, "critic.pt")
@@ -150,7 +167,25 @@ def _run(args, wb) -> int:
         counters.update(json.load(open(state_path)))
         if os.path.exists(base_eval_path):
             base_records = json.load(open(base_eval_path))
+        saved = counters.pop("split", None)
+        if saved is not None:
+            for key in ("train_states", "eval_states"):
+                if getattr(args, key + "_list") is None:
+                    setattr(args, key + "_list", saved[key])
+                elif getattr(args, key + "_list") != saved[key]:
+                    raise SystemExit("--%s differs from the run being resumed (%s)" % (key, saved[key]))
+            if args.train_states_list:
+                full_tables = ve.get_attr("_init_states")
+                set_train_states()
+        elif args.train_states_list or args.eval_states_list:
+            raise SystemExit("--resume: the saved run has no recorded split; refusing to change it")
         print("  [resume] %s" % counters, flush=True)
+        exp = [(args.eval_states_list[i % len(args.eval_states_list)] if args.eval_states_list else i % 50)
+               for i in range(args.eval_episodes)]
+        if base_records is not None and [r.get("init_state", r["episode_id"] % 50)
+                                         for r in base_records[:len(exp)]] != exp[:len(base_records)]:
+            print("  [resume] cached base eval used other states, recomputing", flush=True)
+            base_records = None
     if args.eval_every_episodes and not counters["next_eval"]:
         counters["next_eval"] = counters["episodes"] + args.eval_every_episodes
 
@@ -159,7 +194,8 @@ def _run(args, wb) -> int:
             return
         critic.save(critic_path)
         buf.save(buffer_path)
-        _atomic_json(state_path, counters)
+        _atomic_json(state_path, {**counters, "split": {"train_states": args.train_states_list,
+                                                        "eval_states": args.eval_states_list}})
 
     # per environment bookkeeping
     pend = None                                   # dict of tensors for the previous decision, or None
@@ -196,7 +232,7 @@ def _run(args, wb) -> int:
 
     def reset_envs():
         nonlocal raw, pend, pend_valid
-        set_initial_states(ve, "train", n_envs, per_task=1, eval_batch=0, n_init_states=n_envs)
+        set_train_states()
         raw, _ = ve.reset(seed=train_reset_seeds(args.seed, counters["episodes"] + 1, n_envs))
         pend, pend_valid[:] = None, False
         for i in range(n_envs):
@@ -325,7 +361,9 @@ def _run(args, wb) -> int:
             ids = list(range(args.eval_episodes))
             common = dict(episode_ids=ids, n_candidates=n_cand, chunk_h=h, horizon=args.episode_length,
                           policy_seed=args.seed, env_seed=args.seed, device=device,
-                          candidate_chunk=args.candidate_chunk or None)
+                          candidate_chunk=args.candidate_chunk or None, init_states=args.eval_states_list)
+            if args.train_states_list:  # evaluation needs the full table; reset_envs() restores the restriction
+                restrict_train_states(ve, full_tables, None)
             if base_records is None:
                 base_records = run_eval(model, None, ve, env_pre, env_post, prompts, mode="base", **common)
                 _atomic_json(base_eval_path, base_records)

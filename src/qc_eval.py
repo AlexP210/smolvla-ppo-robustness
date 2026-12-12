@@ -2,8 +2,8 @@
 # Licensed under the Apache License, Version 2.0.
 """Paired evaluation of a steered frozen policy against its own base draw.
 
-Every episode id fixes an initial state (id % 50), a simulator reset seed and, at each decision, the noise of
-candidate 0. The base arm executes candidate 0 only. The steered arm draws N candidates (candidate 0 identical to
+Every episode id fixes an initial state (id % 50, or states[id % len(states)] with --init_states), a simulator
+reset seed and, at each decision, the noise of candidate 0. The base arm executes candidate 0 only. The steered arm draws N candidates (candidate 0 identical to
 the base noise) and executes the critic's argmax. Both arms therefore see the same starting configurations and the
 same base noise per (episode, decision), so a difference between them is the critic's doing.
 
@@ -25,12 +25,21 @@ import torch
 
 try:
     from .eval_noise import env_reset_seed, initial_flow_noise
+    from .init_states import parse_states
     from .qc_sampler import chosen_chunk, env_actions, sample_candidates
 except ImportError:
     from eval_noise import env_reset_seed, initial_flow_noise
+    from init_states import parse_states
     from qc_sampler import chosen_chunk, env_actions, sample_candidates
 
 N_INIT_STATES = 50
+
+
+def state_for_episode(episode_id: int, init_states: Optional[Sequence[int]] = None) -> int:
+    """Initial state id of an episode: states[id % len(states)], or id % 50 when no list is given."""
+    if init_states:
+        return int(init_states[int(episode_id) % len(init_states)])
+    return int(episode_id) % N_INIT_STATES
 
 
 # statistics --------------------------------------------------------------------------------------------------
@@ -81,10 +90,11 @@ def summarize(base: List[dict], steered: List[dict]) -> dict:
     for name, arm in (("base", b), ("steered", s)):
         rate, lo, hi = wilson_interval(sum(arm), len(arm))
         out[name] = {"successes": int(sum(arm)), "rate": rate, "wilson95": [lo, hi]}
-    # per initial state table
+    # per initial state table, keyed by the actual state id recorded with each episode
+    state_of = {r["episode_id"]: int(r["init_state"]) for r in base if "init_state" in r}
     table: Dict[int, Dict[str, int]] = {}
     for i, bi, si in zip(ids, b, s):
-        row = table.setdefault(i % N_INIT_STATES, {"n": 0, "base": 0, "steered": 0})
+        row = table.setdefault(state_of.get(i, i % N_INIT_STATES), {"n": 0, "base": 0, "steered": 0})
         row["n"] += 1
         row["base"] += int(bi)
         row["steered"] += int(si)
@@ -197,8 +207,11 @@ def set_egl_device_from_cuda_visible() -> None:
 @torch.no_grad()
 def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episode_ids: Sequence[int],
              n_candidates: int, chunk_h: int, horizon: int, policy_seed: int, env_seed: int, device,
-             candidate_chunk: Optional[int] = None) -> List[dict]:
-    """Run the given episode ids, `ve.num_envs` at a time. mode is 'base' (candidate 0) or 'steered' (argmax)."""
+             candidate_chunk: Optional[int] = None, init_states: Optional[Sequence[int]] = None) -> List[dict]:
+    """Run the given episode ids, `ve.num_envs` at a time. mode is 'base' (candidate 0) or 'steered' (argmax).
+
+    Episode i starts from `init_states[i % len(init_states)]` (default `i % 50`). The workers must hold the full
+    initial state table."""
     try:
         from .env_libero import adapt_observation
     except ImportError:
@@ -217,7 +230,7 @@ def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episod
     for rnd, start in enumerate(range(0, len(all_ids), n_envs)):
         real = all_ids[start:start + n_envs]
         ids = real + [real[-1]] * (n_envs - len(real))
-        ve.set_attr("init_state_id", [int(i) % N_INIT_STATES for i in ids])
+        ve.set_attr("init_state_id", [state_for_episode(i, init_states) for i in ids])
         ve.set_attr("_reset_stride", [0] * n_envs)
         raw, _ = ve.reset(seed=[env_reset_seed(env_seed, i) for i in ids])
         solved = np.zeros(n_envs, dtype=bool)
@@ -247,7 +260,8 @@ def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episod
                 break
         for i, eid in enumerate(real):
             records.append({"episode_id": int(eid), "success": bool(solved[i]), "succ_step": int(succ_step[i]),
-                            "mode": mode})
+                            "mode": mode,
+                            "init_state": state_for_episode(eid, init_states)})
     return records
 
 
@@ -265,6 +279,8 @@ def main(argv=None) -> int:
     ap.add_argument("--episode_length", type=int, default=520)
     ap.add_argument("--denoise_steps", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--init_states", default=None,
+                    help="initial states to cycle through, e.g. '0-4,7' (episode i uses states[i %% len]); default all 50")
     ap.add_argument("--skip_base", action="store_true", help="evaluate only the steered arm")
     try:
         from .qc_wandb import WandbLogger, add_wandb_args
@@ -272,6 +288,10 @@ def main(argv=None) -> int:
         from qc_wandb import WandbLogger, add_wandb_args
     add_wandb_args(ap)
     args = ap.parse_args(argv)
+    try:
+        args.init_states_list = parse_states(args.init_states)
+    except ValueError as exc:
+        raise SystemExit("--init_states: %s" % exc)
     wb = WandbLogger(args, args.output_dir, mode=args.wandb_mode, project=args.wandb_project,
                      run_name=args.wandb_run_name)
     try:
@@ -301,7 +321,8 @@ def _main(args, wb) -> int:
     prompts = get_task_prompts(ve)
     ids = list(range(args.episodes))
     common = dict(episode_ids=ids, n_candidates=args.n_candidates, chunk_h=args.chunk_h,
-                  horizon=args.episode_length, policy_seed=args.seed, env_seed=args.seed, device=device)
+                  horizon=args.episode_length, policy_seed=args.seed, env_seed=args.seed, device=device,
+                  init_states=args.init_states_list)
     t0 = time.time()
     steered = run_eval(model, critic, ve, env_pre, env_post, prompts, mode="steered", **common)
     base = [] if args.skip_base else run_eval(model, None, ve, env_pre, env_post, prompts, mode="base", **common)
