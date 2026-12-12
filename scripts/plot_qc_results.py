@@ -1,4 +1,4 @@
-"""Plot a QC best-of-N training run: eval success, training return, critic Q, TD loss, and the final paired eval.
+"""Plot a QC best-of-N training run: training success (= return), critic Q, TD loss, and the final paired eval.
 
 usage: python scripts/plot_qc_results.py RUN_DIR FINAL_EVAL_DIR OUT_DIR
 RUN_DIR holds metrics.jsonl; FINAL_EVAL_DIR holds summary.json from qc_eval.py.
@@ -15,7 +15,7 @@ import numpy as np  # noqa: E402
 BASE, STEER = "#f47230", "#257de0"      # orange = base policy, blue = critic-steered
 INK, SUB, GRID = "#191919", "#666666", "#e6e6e6"
 WARMUP_EPISODES = 100                    # the first 100 training episodes act as the base policy
-WINDOW = 50
+WINDOW, FIRST = 50, 20                   # rolling window; skip the first 20 episodes (window too short)
 
 
 def style(ax, title, ylabel, xlabel=None):
@@ -42,79 +42,57 @@ def main(run, final, out):
     rows = [json.loads(l) for l in open(os.path.join(run, "metrics.jsonl"))]
     ep = [r for r in rows if r["type"] == "episode"]
     tr = [r for r in rows if r["type"] == "train" and r.get("td_loss") is not None]
-    ev = [r for r in rows if r["type"] == "eval"]
     fin = json.load(open(os.path.join(final, "summary.json")))
-    last_steps = max(r["env_steps"] for r in rows if "env_steps" in r)
     k = 1000.0
+    xlab = "environment steps (thousands)"
 
     fig, axs = plt.subplots(2, 2, figsize=(11, 7), facecolor="white")
-    # A: paired eval success against env steps (training states, 50 fixed states)
-    ax = axs[0, 0]
-    xs = [r["env_steps"] / k for r in ev] + [last_steps / k]
-    for name, col, label in (("base", BASE, "Base policy"), ("steered", STEER, "Critic-steered")):
-        ys, lo, hi = [], [], []
-        for r in ev:
-            n, s = r["n_episodes"], r[name]["successes"]
-            ys.append(s / n); a, b = wilson(s, n); lo.append(a); hi.append(b)
-        n, s = fin["n_episodes"], fin[name]["successes"]
-        ys.append(s / n); a, b = wilson(s, n); lo.append(a); hi.append(b)
-        ys, lo, hi = map(np.array, (ys, lo, hi))
-        ax.errorbar(xs, ys, yerr=[ys - lo, hi - ys], color=col, lw=2, marker="o", ms=5, capsize=3, label=label)
-        ax.annotate("%s %d%%" % (label.split()[0], round(100 * ys[-1])), (xs[-1], ys[-1]), xytext=(6, 0),
-                    textcoords="offset points", va="center", fontsize=9, color=INK)
-    ax.set_ylim(0.3, 1.02); ax.set_xlim(0, last_steps / k * 1.18)
-    ax.legend(frameon=False, fontsize=8, loc="lower right")
-    style(ax, "Paired eval success (95% Wilson interval)", "success rate", "environment steps (thousands)")
 
-    # B: training return (sparse reward = success flag), rolling mean; orange while acting as base, blue once steering
-    ax = axs[0, 1]
+    # A: training success. The reward is the sparse success flag, so the return per episode is that same 0/1.
+    ax = axs[0, 0]
     succ = np.array([float(r["success"]) for r in ep]); stp = np.array([r["env_steps"] for r in ep]) / k
     roll = np.array([succ[max(0, i - WINDOW + 1):i + 1].mean() for i in range(len(succ))])
-    split, first = WARMUP_EPISODES, 20       # skip the first 20 episodes: the window is too short to mean anything
-    ax.plot(stp[first:split], roll[first:split], color=BASE, lw=2, label="warm-up (base policy)")
-    ax.plot(stp[split - 1:], roll[split - 1:], color=STEER, lw=2, label="steering on (10% random candidate)")
-    ax.axvline(stp[split - 1], color=GRID, lw=1)
+    ax.plot(stp[FIRST:WARMUP_EPISODES], roll[FIRST:WARMUP_EPISODES], color=BASE, lw=2, label="warm-up (base policy)")
+    ax.plot(stp[WARMUP_EPISODES - 1:], roll[WARMUP_EPISODES - 1:], color=STEER, lw=2,
+            label="steering on (10% random candidate)")
+    ax.axvline(stp[WARMUP_EPISODES - 1], color=GRID, lw=1)
     ax.set_ylim(0.3, 1.02); ax.legend(frameon=False, fontsize=8, loc="lower right")
-    style(ax, "Training return (mean of last %d episodes)" % WINDOW, "return (0 or 1 per episode)",
-          "environment steps (thousands)")
+    style(ax, "Training success = return (mean of last %d episodes)" % WINDOW, "success rate / return (0 or 1)", xlab)
 
-    # C: critic mean Q = predicted discounted return
-    ax = axs[1, 0]
+    # B: critic mean Q = predicted discounted return
+    ax = axs[0, 1]
     tx = np.array([r["env_steps"] for r in tr]) / k
     q = np.array([r["q_mean"] for r in tr])
-    sm = np.array([q[max(0, i - 9):i + 1].mean() for i in range(len(q))])
-    ax.plot(tx, sm, color=STEER, lw=2)
-    style(ax, "Critic mean Q, predicted discounted return (smoothed)", "Q", "environment steps (thousands)")
+    ax.plot(tx, np.array([q[max(0, i - 9):i + 1].mean() for i in range(len(q))]), color=STEER, lw=2)
+    style(ax, "Critic mean Q, predicted discounted return (smoothed)", "Q", xlab)
 
-    # D: TD loss
-    ax = axs[1, 1]
+    # C: TD loss
+    ax = axs[1, 0]
     tl = np.array([r["td_loss"] for r in tr])
-    sm = np.exp(np.array([np.log(np.maximum(tl[max(0, i - 9):i + 1], 1e-9)).mean() for i in range(len(tl))]))
-    ax.plot(tx, sm, color=STEER, lw=2)
+    ax.plot(tx, np.exp(np.array([np.log(np.maximum(tl[max(0, i - 9):i + 1], 1e-9)).mean() for i in range(len(tl))])),
+            color=STEER, lw=2)
     ax.set_yscale("log")
-    style(ax, "Critic TD loss (smoothed)", "TD loss (log scale)", "environment steps (thousands)")
+    style(ax, "Critic TD loss (smoothed)", "TD loss (log scale)", xlab)
+
+    # D: final paired eval, two bars
+    ax = axs[1, 1]
+    for i, (name, col) in enumerate((("base", BASE), ("steered", STEER))):
+        s, n = fin[name]["successes"], fin["n_episodes"]
+        lo, hi = wilson(s, n)
+        ax.bar(i, s / n, width=0.5, color=col)
+        ax.errorbar(i, s / n, yerr=[[s / n - lo], [hi - s / n]], color=INK, capsize=5, lw=1.5)
+        ax.text(i, hi + 0.02, "%d/100" % s, ha="center", fontsize=10, color=INK)
+    ax.set_xticks([0, 1]); ax.set_xticklabels(["Base policy", "Critic-steered"]); ax.set_ylim(0, 1.12)
+    fl = fin["flips"]
+    ax.set_xlabel("fail→success %d, success→fail %d, sign test p=%.0e" %
+                  (fl["fail_to_success"], fl["success_to_fail"], fin["sign_test_p"]), color=SUB, fontsize=9)
+    style(ax, "Final eval, 100 paired episodes (95% Wilson interval)", "success rate")
 
     fig.suptitle("QC best-of-N on LIBERO-10 task 2, all 50 initial states, UTD 4, 3 envs (seed 0)", x=0.01, ha="left",
                  fontsize=12, color=INK)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     os.makedirs(out, exist_ok=True)
     fig.savefig(os.path.join(out, "qc_training.png"), dpi=150)
-
-    # final paired eval
-    fig, ax = plt.subplots(figsize=(5.4, 4.2), facecolor="white")
-    for i, (name, col, label) in enumerate((("base", BASE, "Base policy"), ("steered", STEER, "Critic-steered"))):
-        s, n = fin[name]["successes"], fin["n_episodes"]
-        lo, hi = wilson(s, n)
-        ax.bar(i, s / n, width=0.55, color=col)
-        ax.errorbar(i, s / n, yerr=[[s / n - lo], [hi - s / n]], color=INK, capsize=5, lw=1.5)
-        ax.text(i, hi + 0.015, "%d/%d" % (s, n), ha="center", fontsize=10, color=INK)
-    ax.set_xticks([0, 1]); ax.set_xticklabels(["Base policy", "Critic-steered"]); ax.set_ylim(0, 1.1)
-    fl = fin["flips"]
-    style(ax, "Final paired eval, 100 episodes (50 states x 2 noise draws)", "success rate")
-    fig.text(0.5, 0.01, "fail→success %d, success→fail %d, sign test p=%.0e" %
-             (fl["fail_to_success"], fl["success_to_fail"], fin["sign_test_p"]), ha="center", fontsize=9, color=SUB)
-    fig.tight_layout(rect=(0, 0.05, 1, 1))
-    fig.savefig(os.path.join(out, "qc_final_eval.png"), dpi=150)
 
 
 if __name__ == "__main__":

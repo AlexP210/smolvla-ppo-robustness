@@ -6,14 +6,12 @@ SmolVLA (`HuggingFaceVLA/smolvla_libero`) stays frozen. At every decision it sam
 
 **Final paired evaluation, 100 episodes** (the 50 stored initial states, two noise draws each, same state and noise for both arms): the base policy succeeds 62/100 (Wilson 95% interval 52-71%) and the critic-steered policy 96/100 (90-98%), with 36 episodes that went from failure to success and 2 from success to failure (exact sign test p = 5e-9).
 
-![Training curves](docs/figures/qc_training.png)
-
-![Final paired evaluation](docs/figures/qc_final_eval.png)
+![Training curves and final evaluation](docs/figures/qc_training.png)
 
 How to read the graphs:
-- Paired eval success: three interim evaluations on 48 fixed states, then the final 100 episodes. The base policy is evaluated once and reused for the interim evaluations, so its first three points are the same number.
-- Training return: each episode's return is the sparse success flag (0 or 1), averaged over the last 50 episodes. The first 100 episodes act as the base policy (orange); after that the critic steers, with a 10% random candidate for exploration, so training return runs below the deterministic evaluation.
+- Training success and return are the same curve: the reward is the sparse success flag, so each episode's return is 0 or 1. It is the mean of the last 50 training episodes. The first 100 episodes act as the base policy (orange); after that the critic steers, with a 10% random candidate for exploration, so training success runs below the deterministic evaluation.
 - Critic mean Q is the critic's predicted discounted return, and the TD loss is the critic's training loss; both are smoothed over 10 logged points.
+- The bars are the final 100-episode paired evaluation only.
 - Regenerate with `python scripts/plot_qc_results.py RUN_DIR FINAL_EVAL_DIR docs/figures`.
 
 Caveats: the evaluation states are the same 50 initial states the training episodes start from (noise differs), and this is one seed, one task and one run. The documents above list what has not been tested.
