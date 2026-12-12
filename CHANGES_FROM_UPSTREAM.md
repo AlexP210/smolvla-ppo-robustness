@@ -141,3 +141,34 @@ result is reported there or anywhere else in this repository.
 full rank one, the declared control path against the same model without the declaration, the head opener against
 a naming change, the reference anchor against a policy trained in place and against an adapter only one, and the
 narrowed parity scope itself so that widening it again fails here.
+
+## 2026-12-11, advantage statistics and critic warm-up
+
+`src/advantage_stats.py` is new. After GAE and before the batch standardisation, the trainer records what each
+collection's raw advantages are made of: their mean, spread and largest magnitude; the spread of the part driven
+by rewards (GAE rerun with every value set to zero, using the unchanged `compute_gae`) and of the part the critic
+contributes (the difference); the fraction of timesteps a success reaches through the GAE trace and their share of
+the total |advantage|; and the critic's explained variance of the returns. They go into `metrics.jsonl` beside the
+existing statistics, and the reward/critic spreads and explained variance are printed on each cycle line. Nothing
+the update uses changes.
+
+`--critic_warmup N` is new and defaults to 0, which is the upstream behaviour. For the first N cycles the policy's
+parameter group (group 0 of `build_optimizer`) has learning rate 0, so only the critic learns; Adam's moments still
+accumulate. Each cycle's record says whether it was a warm-up cycle.
+
+`--no_adv_norm` is new and off by default. Set, the trainer passes the raw GAE advantages to the
+update instead of standardising them over the batch with `normalize_advantages`, which is unchanged. Each cycle's
+record says which was used (`adv_normalized`).
+
+## 2026-12-11, gradient accumulation over stored timesteps and per-cycle update statistics
+
+`--accum_steps K` is new and defaults to 1, which is the upstream behaviour of one optimiser step per stored
+timestep. Above 1 the trainer sums the gradients of K timesteps (each still one micro batch of every environment,
+through the `accum_index`/`accum_total` arguments `ppo_step_stored` already had) into one optimiser step, and
+visits the timesteps in a shuffled order seeded by the run seed, the cycle and the epoch. K must divide
+`--rollout_steps`.
+
+Each cycle's record now also carries averages over the whole cycle (`avg_ratio_mean`, `avg_clip_frac`,
+`avg_pg_loss`, `avg_v_loss`, `avg_loss`, `avg_ratio_median`, `max_ratio_max`, `avg_grad_norm`), `approx_kl`
+(prev minus new log likelihood of the stored actions, averaged over the cycle's optimiser steps), and
+`train_successes_by_task`. The existing un-prefixed statistics are unchanged and still describe the last step.

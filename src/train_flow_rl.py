@@ -46,6 +46,7 @@ from checkpoint import load_checkpoint, save_checkpoint  # noqa: E402
 from env_libero import build_env, get_task_prompts, set_initial_states  # noqa: E402
 from env_processors import make_processors  # noqa: E402
 from gae import compute_gae, normalize_advantages  # noqa: E402
+from advantage_stats import advantage_stats  # noqa: E402
 from model_setup import build_model, build_optimizer  # noqa: E402
 from ppo_diagnostics import (aggregate_optimizer_steps, distribution,  # noqa: E402
                               explained_variance, reward_report)
@@ -104,6 +105,10 @@ def parse_args(argv=None):
     p.add_argument("--rollout_steps", type=int, required=True, help="decisions per environment per cycle")
     p.add_argument("--action_steps", type=int, default=1, help="actions executed from one plan")
     p.add_argument("--epochs", type=int, default=1, help="passes over the stored segment per cycle")
+    p.add_argument("--accum_steps", type=int, default=1,
+                   help="stored timesteps whose gradients are summed into one optimiser step (each timestep is "
+                        "one micro batch of every environment); must divide --rollout_steps. 1 is the historical "
+                        "one step per timestep. Above 1 the timesteps are visited in a seeded shuffled order")
 
     p.add_argument("--clip_range", type=float, default=0.2)
     p.add_argument("--value_coef", type=float, default=0.5)
@@ -119,6 +124,10 @@ def parse_args(argv=None):
     p.add_argument("--eval_episodes", type=int, default=0, help="episodes per task at each evaluation")
     p.add_argument("--eval_horizon", type=int, default=0, help="scoring budget, zero means the episode length")
     p.add_argument("--ckpt_every", type=int, default=0)
+    p.add_argument("--no_adv_norm", action="store_true",
+                   help="use the raw GAE advantages instead of standardising them over the batch")
+    p.add_argument("--critic_warmup", type=int, default=0,
+                   help="cycles at the start of the run in which only the critic learns (actor learning rate 0)")
     p.add_argument("--resume", action="store_true")
 
     # The guard's thresholds have no defaults. A threshold that fits one setting will eventually kill a healthy
@@ -270,10 +279,16 @@ def check_trainer_args(args) -> None:
             "value or inf." % args.grad_clip)
     if args.updates < 1:
         raise SystemExit("--updates %d runs no cycle at all. Use at least 1." % args.updates)
+    if not 0 <= args.critic_warmup < args.updates:
+        raise SystemExit("--critic_warmup %d must be at least 0 and below --updates %d, or the policy never trains."
+                         % (args.critic_warmup, args.updates))
     if args.epochs < 1:
         raise SystemExit(
             "--epochs %d runs the update loop zero times per cycle, so a whole collection cycle would be paid "
             "for and nothing graded. Use at least 1." % args.epochs)
+    if args.accum_steps < 1 or args.rollout_steps % args.accum_steps:
+        raise SystemExit("--accum_steps %d must be positive and divide --rollout_steps %d, or some stored "
+                         "timesteps would be graded in a partial step." % (args.accum_steps, args.rollout_steps))
     if args.rollout_steps < 1:
         raise SystemExit(
             "--rollout_steps %d stores no timestep, so the cycle would grade nothing and collection would stack "
@@ -530,8 +545,14 @@ def main(argv=None):
     rolling = init_obs
     ratio_checked = False
 
+    actor_lr = optimizer.param_groups[0]["lr"]
     for cycle in range(start, args.updates):
         set_initial_states(ve, "train", n_envs, per_task=1, eval_batch=0, n_init_states=n_envs)
+        # Group 0 is the policy, group 1 the critic (build_optimizer). During the warm-up the policy's learning
+        # rate is zero, so its weights stay where they are while the critic learns the returns of the initial
+        # policy; Adam's moment estimates still accumulate. Set every cycle so that a resumed run gets it right.
+        warming = cycle < args.critic_warmup
+        optimizer.param_groups[0]["lr"] = 0.0 if warming else actor_lr
         model.train()
         t0 = time.time()
         buf = collect_rollout(model, ve, env_pre, env_post, prompts, args.rollout_steps,
@@ -543,21 +564,41 @@ def main(argv=None):
                                    buf["dones"].to(device), buf["bootstrap"].to(device),
                                    gamma=args.gamma, lam_gae=args.gae_lambda)
         advantage_before = distribution(adv)
-        adv = normalize_advantages(adv)
+        adv_record = advantage_stats(buf["rewards"].to(device), buf["values"].to(device), buf["dones"].to(device),
+                                     buf["bootstrap"].to(device), adv, returns,
+                                     gamma=args.gamma, lam_gae=args.gae_lambda)
+        # Standardising rescales every batch to unit spread, so a batch with one success and one with ten push
+        # the policy equally hard, and the critic's error on timesteps no reward reaches is scaled up with them.
+        # Unstandardised, a batch's step is as large as its advantages; Adam's running second moment then makes
+        # the low-signal batches take small steps relative to the rest.
+        if not args.no_adv_norm:
+            adv = normalize_advantages(adv)
         advantage_after = distribution(adv)
         reward_stats = reward_report(buf["rewards"])
         value_stats = distribution(buf["values"])
         return_stats = distribution(returns)
         critic_fit = explained_variance(buf["values"], returns)
 
-        # One stored timestep per optimiser step. The observation the update re evaluates against belongs to a
+        # Each micro batch is one stored timestep: the observation the update re evaluates against belongs to a
         # single timestep, so a wider slice would pair one observation with several timesteps' trajectories.
+        # --accum_steps sums the gradients of that many timesteps into one optimiser step, so a step averages
+        # accum_steps x n_envs samples instead of n_envs. With accumulation the timesteps are shuffled per epoch
+        # (seeded by run seed, cycle and epoch) so a step mixes early and late decisions.
         last = {}
         step_records = []
         stepped = skipped = 0
+        micro = []   # every micro batch's statistics, for per-cycle averages
+        steps = []   # every optimiser step's statistics (the last micro batch of each step)
+        k = args.accum_steps
         for _epoch in range(args.epochs):
-            for t in range(args.rollout_steps):
-                last = ppo_step_stored(
+            if k > 1:
+                g = torch.Generator().manual_seed(int(args.seed) * 1_000_003 + cycle * 101 + _epoch)
+                order = torch.randperm(args.rollout_steps, generator=g).tolist()
+            else:
+                order = list(range(args.rollout_steps))
+            accum_state = {}
+            for j, t in enumerate(order):
+                out = ppo_step_stored(
                     model, buf["env_obs"][t],
                     chains=buf["chains"][:, t],
                     denoise_inds=buf["denoise_inds"][:, t],
@@ -566,13 +607,17 @@ def main(argv=None):
                     advantages=adv[:, t], returns=returns[:, t],
                     clip_range=args.clip_range, value_coef=args.value_coef, kl_coef=args.kl_coef,
                     grad_clip_norm=args.grad_clip, kl_anchor=args.kl_coef != 0.0,
-                    n_action_steps=args.action_steps)
-                step_records.append(last)
-
-                if last.get("step_skipped"):
-                    skipped += 1
-                else:
-                    stepped += 1
+                    n_action_steps=args.action_steps,
+                    accum_index=j % k, accum_total=k, accum_state=accum_state)
+                micro.append(out)
+                if not out.get("accumulating"):
+                    last = out
+                    steps.append(out)
+                    step_records.append(out)
+                    if out.get("step_skipped"):
+                        skipped += 1
+                    else:
+                        stepped += 1
 
                 # The first update of the run happens before any parameter has moved, so the recomputed
                 # likelihood must equal the stored one and the ratio must be one. Any other value means the two
@@ -581,7 +626,7 @@ def main(argv=None):
                 # here, rather than left to a reader noticing a printed number.
                 if not ratio_checked:
                     ratio_checked = True
-                    r = float(last.get("ratio_mean", float("nan")))
+                    r = float(out.get("ratio_mean", float("nan")))
                     print("  [invariant] first update ratio %.6f, tolerance %g" % (r, RATIO_TOLERANCE),
                           flush=True)
                     if not abs(r - 1.0) <= RATIO_TOLERANCE:
@@ -593,9 +638,33 @@ def main(argv=None):
 
         # The clip range is recorded alongside the statistics it shapes. A reader that has to assume it cannot
         # tell a run that used a different one, and would draw the band in the wrong place without saying so.
+        def _mean(rows, key):
+            vals = [float(r[key]) for r in rows if r.get(key) is not None and np.isfinite(float(r[key]))]
+            return float(np.mean(vals)) if vals else float("nan")
+        # Averages over the whole cycle. The un-prefixed keys below (from **last) are the final optimiser step only.
+        # approx_kl is -mean(log ratio) of each step's final micro batch (prev - new log-likelihood of the stored
+        # actions), averaged over steps: how far the policy has moved from the rollout policy while updating.
+        cycle_stats = {
+            "accum_steps": k, "epochs": args.epochs,
+            "avg_ratio_mean": _mean(micro, "ratio_mean"), "avg_clip_frac": _mean(micro, "clip_frac"),
+            "avg_pg_loss": _mean(micro, "pg_loss"), "avg_v_loss": _mean(micro, "v_loss"),
+            "avg_loss": _mean(micro, "loss"),
+            "avg_ratio_median": _mean(steps, "ratio_median"),
+            "max_ratio_max": max((float(r["ratio_max"]) for r in steps), default=float("nan")),
+            "avg_grad_norm": _mean(steps, "grad_norm"),
+            "approx_kl": float(np.mean([float(r["prev_logp_mean"]) - float(r["new_logp_mean"]) for r in steps]))
+            if steps else float("nan"),
+            "approx_kl_final_step": (float(steps[-1]["prev_logp_mean"]) - float(steps[-1]["new_logp_mean"]))
+            if steps else float("nan"),
+        }
+        succ_by_task = {}
+        rewarded = (buf["rewards"] > 0).sum(dim=1).tolist()
+        for (_suite, tid), n in zip(tasks, rewarded):
+            succ_by_task[str(tid)] = succ_by_task.get(str(tid), 0) + int(n)
+        cycle_stats["train_successes_by_task"] = succ_by_task
         record = {"cycle": cycle, "seconds": round(time.time() - t0, 1),
                   "clip_range": args.clip_range, "updates_stepped": stepped, "updates_skipped": skipped,
-                  "reward_mean": float(buf["rewards"].mean()), **last,
+                  "reward_mean": float(buf["rewards"].mean()), "critic_warmup": warming, "adv_normalized": not args.no_adv_norm, **adv_record, **last, **cycle_stats,
                   "diagnostics": {
                       "advantage_before_normalization": advantage_before,
                       "advantage_after_normalization": advantage_after,
@@ -607,10 +676,12 @@ def main(argv=None):
                   }}
         with open(metrics_path, "a") as fh:
             fh.write(json.dumps(record) + "\n")
-        print("  cycle %d/%d  ratio %.3f  clip %.3f  grad %.2f  reward %.4f"
-              % (cycle, args.updates, last.get("ratio_mean", float("nan")),
-                 last.get("clip_frac", float("nan")), last.get("grad_norm", float("nan")),
-                 record["reward_mean"]), flush=True)
+        print("  cycle %d/%d%s  avg ratio %.3f  avg clip %.3f  kl %.4f  avg grad %.2f  reward %.4f  adv std %.3g "
+              "(reward %.3g, critic %.3g)  ev %.2f"
+              % (cycle, args.updates, " [critic warm-up]" if warming else "", cycle_stats["avg_ratio_mean"],
+                 cycle_stats["avg_clip_frac"], cycle_stats["approx_kl"], cycle_stats["avg_grad_norm"],
+                 record["reward_mean"], adv_record["adv_raw_std"], adv_record["adv_reward_std"],
+                 adv_record["adv_critic_std"], adv_record["value_explained_var"]), flush=True)
         pooled = record["diagnostics"]["optimizer_steps"]
         fit = record["diagnostics"]["explained_variance"]
         print("  cycle %d diagnostics  successes %d  approx_kl %s  clip_mean %s  explained_var %s"
