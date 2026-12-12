@@ -1,5 +1,24 @@
 # Robustness of Vision-Language-Action Models through Reinforcement Learning Post-Training
 
+## This branch: QC best-of-N steering of a frozen SmolVLA (LIBERO-10 task 2)
+
+SmolVLA (`HuggingFaceVLA/smolvla_libero`) stays frozen. At every decision it samples 16 action chunks, a critic ensemble trained off-policy on a replay buffer picks the best one, and the first 10 actions run. Reward is the sparse success flag; no policy weights change, so this is a steered policy, not a better VLA. The task is `libero_10` task 2, "turn on the stove and put the moka pot on it". Settings: UTD 4, 16 candidates, chunk length 10, 3 simulator envs, 801 training episodes (about 220,000 environment steps, 2.4 h), seed 0. Details, settings and caveats: [docs/QC_BEST_OF_N.md](./docs/QC_BEST_OF_N.md). Handover and next steps: [docs/HANDOVER_QC.md](./docs/HANDOVER_QC.md).
+
+**Final paired evaluation, 100 episodes** (the 50 stored initial states, two noise draws each, same state and noise for both arms): the base policy succeeds 62/100 (Wilson 95% interval 52-71%) and the critic-steered policy 96/100 (90-98%), with 36 episodes that went from failure to success and 2 from success to failure (exact sign test p = 5e-9).
+
+![Training curves](docs/figures/qc_training.png)
+
+![Final paired evaluation](docs/figures/qc_final_eval.png)
+
+How to read the graphs:
+- Paired eval success: three interim evaluations on 48 fixed states, then the final 100 episodes. The base policy is evaluated once and reused for the interim evaluations, so its first three points are the same number.
+- Training return: each episode's return is the sparse success flag (0 or 1), averaged over the last 50 episodes. The first 100 episodes act as the base policy (orange); after that the critic steers, with a 10% random candidate for exploration, so training return runs below the deterministic evaluation.
+- Critic mean Q is the critic's predicted discounted return, and the TD loss is the critic's training loss; both are smoothed over 10 logged points.
+- Regenerate with `python scripts/plot_qc_results.py RUN_DIR FINAL_EVAL_DIR docs/figures`.
+
+Caveats: the evaluation states are the same 50 initial states the training episodes start from (noise differs), and this is one seed, one task and one run. The documents above list what has not been tested.
+
+
 This repository is a course research project on reinforcement-learning post-training for vision-language-action (VLA) policies. The training code is the history of [smolvla_flow_rl](https://github.com/mturan33/smolvla_flow_rl) (Mehmet Turan Yardimci). The upstream README is preserved, unmodified, in [README_UPSTREAM.md](./README_UPSTREAM.md). The tag `flow-rl-baseline` is that upstream commit, `c161af2100610cf9f411bce23ad57180eb771d44`, before the documentation and CI added for this project.
 
 The previous LeRobot 0.7.1 line is not in this branch. It is `archive/lerobot-0.7.1`, the same commit as GitHub's current `main` (`462e4571`). The tag `original-baseline` (`b07adcc5e3ce42c26a248236dbb3571f84c28c43`) marks the LeRobot commit that line started from. The two histories are not merged.
