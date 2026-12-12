@@ -577,7 +577,7 @@ def main(argv=None):
         reward_stats = reward_report(buf["rewards"])
         value_stats = distribution(buf["values"])
         return_stats = distribution(returns)
-        critic_fit = explained_variance(buf["values"], returns)
+        critic_fit = explained_variance(buf["values"].to(device), returns)
 
         # Each micro batch is one stored timestep: the observation the update re evaluates against belongs to a
         # single timestep, so a wider slice would pair one observation with several timesteps' trajectories.
