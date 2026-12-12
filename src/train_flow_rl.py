@@ -42,6 +42,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from action_model import SmolVLAConfig, SmolVLAForRLActionPrediction  # noqa: E402
+from residual_policy import SmolVLAResidualConfig, SmolVLAResidualPolicy  # noqa: E402
 from checkpoint import load_checkpoint, save_checkpoint  # noqa: E402
 from env_libero import build_env, get_task_prompts, set_initial_states  # noqa: E402
 from env_processors import make_processors  # noqa: E402
@@ -87,8 +88,15 @@ def parse_args(argv=None):
     # No default. This selects the trainable surface, and a default here would silently give every run that omits
     # the flag one specific configuration that nobody chose.
     p.add_argument("--regime", required=True,
-                   choices=("expert_full_vlm_lora", "frozen", "lora", "full"),
-                   help="which part of the policy trains; expert_full_vlm_lora is the recommended default")
+                   choices=("expert_full_vlm_lora", "frozen", "lora", "full", "residual"),
+                   help="which part of the policy trains; expert_full_vlm_lora is the recommended default. "
+                        "residual freezes the policy and trains a Gaussian residual on the executed actions")
+    p.add_argument("--residual_scale", type=float, default=0.2,
+                   help="residual regime: bound on the mean correction, in normalised action units")
+    p.add_argument("--residual_init_std", type=float, default=0.1,
+                   help="residual regime: initial exploration std, in normalised action units")
+    p.add_argument("--residual_min_std", type=float, default=0.02,
+                   help="residual regime: floor on the exploration std")
     # A run whose surface is not the recommended one has to SAY so. Without this the only way to tell a
     # deliberate ablation from a misconfiguration is to ask the person who launched it.
     p.add_argument("--control_arm", action="store_true",
@@ -204,6 +212,17 @@ def check_horizon_args(args) -> None:
         raise SystemExit(
             "--trip_success_floor was given but no evaluation will run, so the floor can never be tested. Set "
             "--eval_episodes and --eval_every, or drop the floor.")
+
+
+def policy_class_and_config(regime, action_steps, residual=None, **common):
+    """The policy class and its configuration for a regime. Shared by the trainer and the evaluation command.
+
+    `residual` holds the residual regime's scale, initial std and floor; None takes the defaults, which is right
+    when a checkpoint will be loaded over them (they live in its state dictionary).
+    """
+    if regime != "residual":
+        return SmolVLAForRLActionPrediction, SmolVLAConfig(**common)
+    return SmolVLAResidualPolicy, SmolVLAResidualConfig(residual_steps=action_steps, **(residual or {}), **common)
 
 
 def check_regime_args(args) -> None:
@@ -464,7 +483,13 @@ def main(argv=None):
     tasks = parse_tasks(args.tasks)
     check_task_args(tasks)
 
-    cfg = SmolVLAConfig(
+    residual = {"residual_scale": args.residual_scale, "residual_init_std": args.residual_init_std,
+                "residual_min_std": args.residual_min_std}
+    if args.regime == "residual":
+        print("  [regime] residual: --noise_level %g is not used; the pretrained policy samples deterministically "
+              "and exploration is the residual's own std" % args.noise_level, flush=True)
+    model_cls, cfg = policy_class_and_config(
+        args.regime, args.action_steps, residual=residual,
         model_path=args.base_policy,
         num_steps=args.denoise_steps,
         noise_method="flow_sde",
@@ -474,7 +499,7 @@ def main(argv=None):
         value_head_layernorm=args.critic_layernorm,
         value_head_popart=args.popart,
     )
-    model = build_model(SmolVLAForRLActionPrediction, cfg, device, args.regime,
+    model = build_model(model_cls, cfg, device, args.regime,
                         args.adapter_rank, args.adapter_alpha,
                         control_arm=args.control_arm, control_reason=args.control_reason)
     optimizer = build_optimizer(model, args.actor_lr, args.critic_lr)
@@ -506,6 +531,8 @@ def main(argv=None):
     # still names the checkpoint. Recorded rather than left to whoever remembers the command.
     provenance = {"regime": args.regime, "denoise_steps": args.denoise_steps,
                   "action_steps": args.action_steps, "noise_level": args.noise_level}
+    if args.regime == "residual":
+        provenance.update(residual)
 
     start = load_checkpoint(args.output_dir, model, optimizer) if args.resume else 0
 

@@ -172,3 +172,23 @@ Each cycle's record now also carries averages over the whole cycle (`avg_ratio_m
 `avg_pg_loss`, `avg_v_loss`, `avg_loss`, `avg_ratio_median`, `max_ratio_max`, `avg_grad_norm`), `approx_kl`
 (prev minus new log likelihood of the stored actions, averaged over the cycle's optimiser steps), and
 `train_successes_by_task`. The existing un-prefixed statistics are unchanged and still describe the last step.
+
+## 2026-12-11, the residual regime
+
+`src/residual_policy.py` is new: `SmolVLAResidualPolicy` freezes the pretrained policy, samples its chunk
+deterministically (flow ODE), and adds a Gaussian correction to the executed actions,
+`delta ~ N(scale * tanh(MLP(x)), sigma)`, where x is the executed base chunk, the proprio state and the step
+averaged pooled action expert features, and sigma is a learnable per dimension scale with a floor. The readout
+starts at zero, so the untrained residual is the pretrained policy exactly. The critic reads x (never delta).
+Collection stores x and delta in the trajectory slot, and the update recomputes the Gaussian density from them
+without running the pretrained policy.
+
+`src/ppo_step.py`: `_recompute_current` returns `model.recompute_logprob_value(...)` when the model defines it,
+before the flow path. Nothing after that call changes, so the residual policy and the flow policy share one update.
+
+`src/model_setup.py` gains the `residual` regime (flow model frozen, residual and critic trainable, a `residual`
+manifest group); it is always a declared control arm. `src/train_flow_rl.py` gains `policy_class_and_config`,
+used by it and by `src/eval_cli.py`, and the flags `--residual_scale`, `--residual_init_std` and
+`--residual_min_std`; the residual corrects `--action_steps` actions per decision. `tests/test_residual_policy.py`
+checks the zero-initialised parity, the stored and recomputed densities, the Gaussian density, the bound and floor,
+and that the shared update moves only the residual and the critic.

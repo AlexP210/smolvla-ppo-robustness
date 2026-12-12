@@ -40,7 +40,6 @@ import torch
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from action_model import SmolVLAConfig, SmolVLAForRLActionPrediction  # noqa: E402
 from checkpoint import load_policy_only  # noqa: E402
 from completeness_gate import EvalReading, gate  # noqa: E402
 from env_libero import build_env, get_task_prompts  # noqa: E402
@@ -48,7 +47,7 @@ from env_processors import make_processors  # noqa: E402
 from evaluate import evaluate  # noqa: E402
 from model_setup import build_model  # noqa: E402
 from train_flow_rl import (ADAPTER_ALPHA_DEFAULT, ADAPTER_RANK_DEFAULT,  # noqa: E402
-                           check_regime_args, check_task_args, parse_tasks)
+                           check_regime_args, check_task_args, parse_tasks, policy_class_and_config)
 
 
 def parse_args(argv=None):
@@ -71,7 +70,7 @@ def parse_args(argv=None):
                    help="actions executed from one plan, must match how the run was trained")
 
     p.add_argument("--regime", required=True,
-                   choices=("expert_full_vlm_lora", "frozen", "lora", "full"),
+                   choices=("expert_full_vlm_lora", "frozen", "lora", "full", "residual"),
                    help="the regime the checkpoint was trained under, since it sets the state dictionary shape")
     # The same defaults the trainer uses, taken from it rather than respelled, so the two entry points cannot
     # drift apart and leave a checkpoint that loads under one and not the other.
@@ -189,7 +188,9 @@ def main(argv=None):
     tasks = parse_tasks(args.tasks)
     check_task_args(tasks)
 
-    cfg = SmolVLAConfig(
+    # Under the residual regime the residual's bound and std are read from the checkpoint.
+    model_cls, cfg = policy_class_and_config(
+        args.regime, args.action_steps,
         model_path=args.base_policy,
         num_steps=args.denoise_steps,
         noise_method="flow_ode",
@@ -199,7 +200,7 @@ def main(argv=None):
         value_head_layernorm=args.critic_layernorm,
         value_head_popart=args.popart,
     )
-    model = build_model(SmolVLAForRLActionPrediction, cfg, device, args.regime,
+    model = build_model(model_cls, cfg, device, args.regime,
                         args.adapter_rank, args.adapter_alpha,
                         enforce_surface=False)
 

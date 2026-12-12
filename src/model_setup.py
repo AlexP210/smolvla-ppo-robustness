@@ -20,6 +20,9 @@ actually produced.
 - frozen: low rank adapters on the language backbone train; the action expert does not.
 - lora: low rank adapters on the action expert train instead; the backbone carries none.
 - full: the action expert trains at full rank; the backbone carries no adapter.
+- residual: the whole pretrained policy is frozen and samples deterministically; a small Gaussian residual on the
+  executed actions trains instead (src/residual_policy.py). Built only with SmolVLAResidualPolicy, and always a
+  declared control arm, since the action expert does not train.
 
 The first regime is recommended because the other three each leave out one of the two things that have to move.
 An adapter on the backbone cannot compensate for an action decoder that never changes, and an action decoder
@@ -63,7 +66,7 @@ try:
 except ImportError:
     from lora_utils import apply_text_model_lora, freeze_module
 
-REGIMES = ("expert_full_vlm_lora", "frozen", "lora", "full")
+REGIMES = ("expert_full_vlm_lora", "frozen", "lora", "full", "residual")
 # The regimes in which the pretrained action head must stay frozen. The behavioural parity rule in the
 # protocol applies to exactly these and to no others; see the module docstring for why the scope is
 # narrow rather than universal.
@@ -82,6 +85,7 @@ GROUP_KEYS = {
     "action_head": ("action_in_proj", "action_out_proj", "action_time_mlp", "state_proj"),
     "backbone_adapters": ("lora",),
     "critic": ("value_head",),
+    "residual": ("residual_head",),
 }
 
 
@@ -229,7 +233,20 @@ def build_model(model_cls, config, device, regime: str, adapter_rank: int, adapt
 
     model = model_cls(config).to(device)
 
-    if regime == "frozen":
+    has_residual = hasattr(model, "residual_head")
+    if has_residual != (regime == "residual"):
+        raise ValueError("regime %r was given with %s, but the residual regime and the residual policy go together "
+                         "and only together" % (regime, type(model).__name__))
+
+    if regime == "residual":
+        freeze_module(model.flow_model)
+        for p in model.residual_head.parameters():
+            p.requires_grad = True
+        print("  [regime] residual, the pretrained policy is frozen and samples deterministically, and a Gaussian "
+              "residual on the %d executed actions trains (bound %.3g, initial std %.3g, floor %.3g)"
+              % (model.residual_steps, float(model.residual_head.scale), float(model.residual_head.log_std.detach().exp().mean()),
+                 float(model.residual_head.min_log_std.exp())), flush=True)
+    elif regime == "frozen":
         apply_text_model_lora(model.flow_model, rank=adapter_rank, lora_alpha=adapter_alpha)
     elif regime == "expert_full_vlm_lora":
         # Order matters. apply_text_model_lora freezes the policy before it injects, so it has to run FIRST;

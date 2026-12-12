@@ -10,6 +10,8 @@
 # The reference anchor is written so that descending the penalty raises the likelihood of the executed action
 # under the current policy, it is off by default, and it is refused outright when the policy carries no adapters
 # to switch off, since there is then no pretrained policy left to anchor to. No entropy term is computed.
+# A policy may supply its own likelihood surface through a `recompute_logprob_value` method (the residual
+# policy does); the update itself is unchanged.
 #
 # Licensed under the Apache License, Version 2.0. You may obtain a copy of the License in the LICENSE file at the
 # root of this repository or at http://www.apache.org/licenses/LICENSE-2.0
@@ -52,7 +54,15 @@ except ImportError:
 
 
 def _recompute_current(model, env_obs, chains, denoise_inds, noise_level):
-    """Re evaluate stored trajectories under the current parameters, with gradients."""
+    """Re evaluate stored trajectories under the current parameters, with gradients.
+
+    A policy that carries its own likelihood surface (the residual policy, src/residual_policy.py) supplies it
+    through `recompute_logprob_value`, returning tensors shaped as the flow surface's are. Everything after this
+    call is shared, so there is still one update.
+    """
+    custom = getattr(model, "recompute_logprob_value", None)
+    if custom is not None:
+        return custom(env_obs, chains, denoise_inds)
     with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
         images, img_masks, lang_tokens, lang_masks, state, _ = model.prep_inputs(env_obs)
         prefix, cache, _ = model.build_prefix_cache(images, img_masks, lang_tokens, lang_masks, state)
