@@ -168,12 +168,12 @@ def flatten_episodes(episodes: Sequence[dict], reference_length: Optional[int] =
 # recompute -------------------------------------------------------------------------------------------------------
 
 def make_recompute(model, store: ObsStore, flat: Dict[str, torch.Tensor], *, chunk_h: int, noise_level: float,
-                   device):
+                   device, compute_values: bool = True):
     """`recompute(rows)` for `rlinf_ppo.run_update`: current chunk-level log probability and value, with gradients.
 
     The backbone is frozen, so its prefix pass runs without gradients; the action expert, the action projections
     and the value head are recomputed at the stored stochastic step, as RLinf's openpi `default_forward` does with
-    joint_logprob off.
+    joint_logprob off. Without `compute_values` (GRPO, no critic) the value is None.
     """
     env_dim = int(model.action_env_dim)
     use_cuda = torch.device(device).type == "cuda"
@@ -188,7 +188,8 @@ def make_recompute(model, store: ObsStore, flat: Dict[str, torch.Tensor], *, chu
                 velocity_fn=model.make_velocity_fn(pad_masks, pkv),
                 chains=flat["chains"][rows].to(device), denoise_inds=flat["denoise_inds"][rows].to(device),
                 num_steps=int(model.lerobot_cfg.num_steps), noise_method="flow_sde", noise_level=noise_level,
-                compute_values=True, value_fn=model.make_value_fn())
-        return chunk_logprob(logp[:, 0].float(), chunk_h, env_dim), values.float().reshape(len(rows), -1)[:, 0]
+                compute_values=compute_values, value_fn=model.make_value_fn() if compute_values else None)
+        lp = chunk_logprob(logp[:, 0].float(), chunk_h, env_dim)
+        return lp, (values.float().reshape(len(rows), -1)[:, 0] if compute_values else None)
 
     return recompute

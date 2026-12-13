@@ -1,6 +1,6 @@
-# RLinf PPO on SmolVLA (LIBERO-10 tasks 2, 5, 0): the PPO arm of the method comparison
+# RLinf PPO and GRPO on SmolVLA (LIBERO-10 tasks 2, 5, 0): the RLinf arms of the method comparison
 
-Branch `features/rlinf_ppo`, built on `feature/qc-best-of-n`. This is RLinf's published LIBERO PPO recipe ported to SmolVLA. It runs on the same tasks, budget and paired evaluation as QC best-of-N ([QC_BEST_OF_N.md](./QC_BEST_OF_N.md)), so the two can be compared as methods. Runs started 2026-12-12; no results yet.
+Branch `features/rlinf_ppo`, built on `feature/qc-best-of-n`. This is RLinf's published LIBERO PPO recipe ported to SmolVLA. It runs on the same tasks, budget and paired evaluation as QC best-of-N ([QC_BEST_OF_N.md](./QC_BEST_OF_N.md)), so the two can be compared as methods. RLinf's LIBERO GRPO recipe runs from the same entry point; see [GRPO](#grpo). PPO runs started 2026-12-12; no results yet.
 
 ## What it does
 
@@ -62,6 +62,25 @@ The RLinf column follows `examples/embodiment/config/libero_spatial_ppo_openpi_q
 
 **Discounting differs from QC.** QC discounts with γ = 0.99 per environment step, which is 0.904 per decision. This recipe uses 0.99 per decision, as RLinf does. Both follow their own source.
 
+## GRPO
+
+`--recipe grpo` or `--recipe grpo_standard` runs RLinf's `libero_10_grpo_openpi.yaml` recipe. Everything above holds except:
+
+- **Groups.** Episodes come in groups of 8 that start from one initial state, as RLinf repeats one reset state id over a group's envs. A round of 16 workers is two groups. Group g of round r starts from state r × (groups per round) + g, set before every round, so the groups walk through all 50 states in order where RLinf draws them at random. The trainer stops if a group's workers ever start from different states.
+- **Advantage.** Each episode's score is its success (RLinf's `calculate_scores`: the summed reward up to its end). Its advantage is (score − group mean) / (group sample std + 1e-6), given to every decision of the episode (`compute_grpo_advantages`). There is no further normalisation.
+- **Filter.** Groups whose mean score lies outside [0.1, 0.9] are dropped (`filter_rewards`). With groups of 8 that is exactly the groups that all failed or all succeeded. Their slots stay in the loss denominator, as RLinf's masked rows do; if every group is dropped, the update still takes its steps on a zero gradient, as RLinf does.
+- **No critic.** The loss is the clipped surrogate alone (`loss_type: actor`). RLinf's GRPO model has no value head; ours keeps the module (the model code builds it) but freezes it, keeps it out of the optimiser and skips it in the recompute.
+- **2 update epochs.** 64 episodes × 52 slots make 13 global batches, so 26 optimiser steps per update.
+
+| Recipe | Episodes per update | Global / micro batch | Actor lr | Source |
+|---|---|---|---|---|
+| `grpo_standard` | 512 | 2048 / 128 | 5e-6 | `libero_10_grpo_openpi.yaml` |
+| `grpo` | 64 | 256 / 64 | 1e-6 | ours: `grpo_standard` shrunk as RLinf's quickstart shrinks PPO |
+| `ppo_standard` | 512 | 2048 / 128 | 5e-6 | `libero_10_ppo_openpi.yaml` |
+| `ppo` (default) | 64 | 256 / 64 | 1e-6 | `libero_spatial_ppo_openpi_quickstart.yaml` |
+
+RLinf publishes no small GRPO configuration. `grpo` applies the quickstart's PPO scaling (8× fewer episodes, 8× smaller global batch, 2× smaller micro batch, 5× lower lr) to the GRPO file, so its batch size is ours, not RLinf's. `grpo_standard` is RLinf's own configuration, but at 512 episodes per update a 3200-episode budget is only 6.25 updates. `tests/test_rlinf_grpo.py` checks every recipe against RLinf's configuration files.
+
 ## Evaluation
 
 The evaluation is QC's paired evaluation. Both arms go through `qc_eval.run_eval` in single-candidate mode with the deterministic flow. Each episode id fixes the initial state, the reset seed and the initial noise at every decision. The pretrained arm is therefore QC's base arm exactly, and the fine-tuned arm differs only in its weights.
@@ -109,8 +128,10 @@ python src/rlinf_eval.py --task_id 2 --base_policy ... --checkpoint_dir runs/rli
 - `src/rlinf_ppo.py`: RLinf's losses, GAE, normalisation, global-batch plan, AdamW groups and update loop. It is a second PPO implementation beside `src/ppo_step.py`, kept separate on purpose: this one is the compared method as RLinf runs it.
 - `src/rlinf_rollout.py`: complete-episode collection, host-side observation storage, and the likelihood recompute for the update.
 - `src/rlinf_eval.py`: model construction (the trainable surface) and the paired evaluation, with a CLI for checkpoints.
-- `src/train_rlinf_ppo.py`: the entry point.
+- `src/rlinf_grpo.py`: RLinf's GRPO scores, advantages, group filter and group initial states.
+- `src/train_rlinf_ppo.py`: the entry point for every recipe.
 - `tests/test_rlinf_ppo.py`: CPU checks. They include parity with RLinf's own `compute_ppo_actor_loss`, `compute_ppo_critic_loss` and `compute_gae_advantages_and_returns`, read out of an RLinf checkout (`RLINF_PATH`, default `../RLinf`), and skipped when none is found.
+- `tests/test_rlinf_grpo.py`: the same for GRPO: parity with `calculate_scores` and `compute_grpo_advantages`, and the recipes against RLinf's YAML files.
 
 **Reused unchanged:**
 - `flow_sde.py` (the sampler and recompute, already adapted from RLinf's openpi code);
@@ -121,4 +142,4 @@ python src/rlinf_eval.py --task_id 2 --base_policy ... --checkpoint_dir runs/rli
 
 **First launch (superseded).** The runs started at 21:19 on 2026-12-12 averaged the loss over real decisions only and batched only those (36 to 44 steps per update). That is not RLinf's weighting, so they were stopped after about 1,300 episodes and restarted with the fix. Their 800-episode evaluations, kept in `runs/rlinf_ppo_v0_tokenmean/`, were task 0 35 → 49 / 100 (p = 0.03) and task 2 59 → 75 / 100 (p = 0.004).
 
-No results yet. QC has one seed on task 2 only; a three-seed comparison needs QC runs on seeds 1 and 2 and on tasks 0 and 5.
+No GRPO runs yet. No results yet. QC has one seed on task 2 only; a three-seed comparison needs QC runs on seeds 1 and 2 and on tasks 0 and 5.

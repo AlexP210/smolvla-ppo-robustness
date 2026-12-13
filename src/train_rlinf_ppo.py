@@ -1,6 +1,12 @@
 # Copyright 2026 the course project authors.
 # Licensed under the Apache License, Version 2.0.
-"""RLinf's LIBERO PPO recipe, ported to SmolVLA, on one LIBERO task (the method compared with QC best-of-N).
+"""RLinf's LIBERO PPO and GRPO recipes, ported to SmolVLA, on one LIBERO task (the methods compared with QC).
+
+`--recipe` picks RLinf's configuration: ppo (the quickstart, the default), ppo_standard, grpo_standard, or grpo
+(grpo_standard shrunk as the quickstart shrinks PPO); see rlinf_ppo.RECIPES. Any flag overrides its recipe value.
+GRPO samples groups of `--group_size` episodes from one initial state, scores each episode by its success, gives
+every decision its group-relative advantage (rlinf_grpo), drops groups that all failed or all succeeded, and trains
+the actor alone with the same clipped surrogate; the description below is the PPO recipe.
 
 Each update collects complete episodes (`--episodes_per_update`, as `--num_envs` workers x rounds; RLinf's
 quickstart uses 64 = 32 envs x 2 rollout epochs), computes GAE per decision with the chunk-level success reward,
@@ -34,7 +40,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from init_states import parse_states, restrict_train_states  # noqa: E402
 from qc_wandb import WandbLogger, add_wandb_args  # noqa: E402
-from rlinf_ppo import (RLINF_DEFAULTS, UpdateConfig, build_adamw, compute_advantages,  # noqa: E402
+from rlinf_grpo import episode_scores, group_filter, group_state_ids, grpo_advantages  # noqa: E402
+from rlinf_ppo import (RECIPES, RLINF_DEFAULTS, UpdateConfig, build_adamw, compute_advantages,  # noqa: E402
                        explained_variance, run_update)
 
 # |mean ratio - 1| on the first micro batch, before any optimiser step. The rollout samples at batch num_envs and the
@@ -71,18 +78,24 @@ def parse_args(argv=None):
     p.add_argument("--eval_seed", type=int, default=0,
                    help="seed of the evaluation episodes (initial noise, reset seeds), fixed across training seeds "
                         "so every run and QC are scored on the same episodes")
-    # RLinf
-    p.add_argument("--episodes_per_update", type=int, default=d["episodes_per_update"])
-    p.add_argument("--update_epoch", type=int, default=d["update_epoch"])
-    p.add_argument("--global_batch_size", type=int, default=d["global_batch_size"])
-    p.add_argument("--micro_batch_size", type=int, default=d["micro_batch_size"])
+    # RLinf. Flags defaulting to None take their recipe's value.
+    p.add_argument("--recipe", choices=sorted(RECIPES), default="ppo")
+    p.add_argument("--episodes_per_update", type=int, default=None)
+    p.add_argument("--update_epoch", type=int, default=None)
+    p.add_argument("--global_batch_size", type=int, default=None)
+    p.add_argument("--micro_batch_size", type=int, default=None)
+    p.add_argument("--group_size", type=int, default=None, help="GRPO: episodes per initial state")
+    p.add_argument("--filter_rewards", type=int, choices=(0, 1), default=None,
+                   help="GRPO: drop groups whose mean score lies outside the bounds")
+    p.add_argument("--rewards_lower_bound", type=float, default=None)
+    p.add_argument("--rewards_upper_bound", type=float, default=None)
     p.add_argument("--noise_level", type=float, default=d["noise_level"])
     p.add_argument("--gamma", type=float, default=d["gamma"], help="per decision (chunk), as RLinf's chunk_level")
     p.add_argument("--gae_lambda", type=float, default=d["gae_lambda"])
     p.add_argument("--clip_ratio", type=float, default=d["clip_ratio_low"])
     p.add_argument("--value_clip", type=float, default=d["value_clip"])
     p.add_argument("--huber_delta", type=float, default=d["huber_delta"])
-    p.add_argument("--lr", type=float, default=d["lr"])
+    p.add_argument("--lr", type=float, default=None)
     p.add_argument("--value_lr", type=float, default=d["value_lr"])
     p.add_argument("--adam_beta1", type=float, default=d["adam_beta1"])
     p.add_argument("--adam_beta2", type=float, default=d["adam_beta2"])
@@ -94,6 +107,13 @@ def parse_args(argv=None):
     add_wandb_args(p)
     p.set_defaults(wandb_project="smolvla-rlinf-ppo")
     args = p.parse_args(argv)
+    recipe = RECIPES[args.recipe]
+    for key, value in recipe.items():
+        if key in ("adv_type", "loss_type"):
+            setattr(args, key, value)
+        elif getattr(args, key) is None:
+            setattr(args, key, value)
+    args.filter_rewards = bool(args.filter_rewards)
     for name in ("num_envs", "chunk_h", "episode_length", "denoise_steps", "max_episodes", "episodes_per_update",
                  "update_epoch", "global_batch_size", "micro_batch_size"):
         if getattr(args, name) < 1:
@@ -108,6 +128,15 @@ def parse_args(argv=None):
                          % (args.num_envs, args.episodes_per_update, args.max_episodes))
     if args.micro_batch_size > args.global_batch_size:
         raise SystemExit("--micro_batch_size must not exceed --global_batch_size")
+    if args.group_size < 1 or args.num_envs % args.group_size:
+        raise SystemExit("--group_size %d must divide --num_envs %d, so every group is one round's consecutive "
+                         "workers" % (args.group_size, args.num_envs))
+    if args.adv_type == "gae" and args.group_size != 1:
+        raise SystemExit("--group_size applies to the GRPO recipes only")
+    if args.adv_type == "grpo" and args.group_size < 2:
+        raise SystemExit("GRPO needs --group_size of at least 2")
+    if args.group_size > 1 and args.train_states:
+        raise SystemExit("--train_states is not supported with groups: the group walk covers all initial states")
     try:
         args.milestone_list = sorted({int(x) for x in str(args.milestones).split(",") if x.strip()})
     except ValueError:
@@ -164,17 +193,22 @@ def _run(args, wb) -> int:
     model = build_policy(args.base_policy, device, denoise_steps=args.denoise_steps, noise_level=args.noise_level)
     if args.chunk_h > model.action_chunk:
         raise SystemExit("--chunk_h %d exceeds the policy chunk %d" % (args.chunk_h, model.action_chunk))
+    with_critic = args.loss_type == "actor_critic"
+    if not with_critic:  # RLinf's GRPO model has no value head; ours keeps the module, frozen and unused
+        for p in model.value_head.parameters():
+            p.requires_grad = False
     optimizer = build_adamw(model, lr=args.lr, value_lr=args.value_lr, betas=(args.adam_beta1, args.adam_beta2),
-                            eps=args.adam_eps, weight_decay=args.weight_decay)
+                            eps=args.adam_eps, weight_decay=args.weight_decay, with_critic=with_critic)
     params = [p for p in model.parameters() if p.requires_grad]
-    print("  [optimizer] AdamW actor lr %.3g (%d tensors), critic lr %.3g (%d tensors), betas (%.3g, %.3g), "
-          "weight decay %.3g" % (args.lr, len(optimizer.param_groups[0]["params"]), args.value_lr,
-                                 len(optimizer.param_groups[1]["params"]), args.adam_beta1, args.adam_beta2,
-                                 args.weight_decay), flush=True)
+    print("  [optimizer] recipe %s: AdamW actor lr %.3g (%d tensors), %s, betas (%.3g, %.3g), weight decay %.3g"
+          % (args.recipe, args.lr, len(optimizer.param_groups[0]["params"]),
+             "critic lr %.3g (%d tensors)" % (args.value_lr, len(optimizer.param_groups[1]["params"]))
+             if with_critic else "no critic", args.adam_beta1, args.adam_beta2, args.weight_decay), flush=True)
+    print("  [recipe] %s" % {k: getattr(args, k) for k in sorted(RECIPES[args.recipe])}, flush=True)
     ucfg = UpdateConfig(update_epoch=args.update_epoch, global_batch_size=args.global_batch_size,
                         micro_batch_size=args.micro_batch_size, clip_ratio_low=args.clip_ratio,
                         clip_ratio_high=args.clip_ratio, value_clip=args.value_clip, huber_delta=args.huber_delta,
-                        clip_grad=args.clip_grad)
+                        clip_grad=args.clip_grad, loss_type=args.loss_type)
 
     n_envs = args.num_envs
     tasks = [(args.suite, args.task_id)] * n_envs
@@ -187,6 +221,8 @@ def _run(args, wb) -> int:
         if args.train_states_list:
             restrict_train_states(ve, full_tables, args.train_states_list)
         set_initial_states(ve, "train", n_envs, per_task=1, eval_batch=0, n_init_states=n_envs)
+        if args.group_size > 1:  # states are set per round (rlinf_grpo.group_state_ids)
+            ve.set_attr("_reset_stride", [0] * n_envs)
 
     metrics_path = os.path.join(args.output_dir, "metrics.jsonl")
     ckpt_dir = os.path.join(args.output_dir, "ckpt")
@@ -209,7 +245,10 @@ def _run(args, wb) -> int:
             saved = json.load(fh)
         if saved.get("split") != {"train_states": args.train_states_list, "eval_states": args.eval_states_list}:
             raise SystemExit("--resume: the saved run used a different train/eval state split")
-        counters.update({k: v for k, v in saved.items() if k != "split"})
+        if saved.get("recipe", "ppo") != args.recipe:
+            raise SystemExit("--resume: the saved run used recipe %s, not %s" % (saved.get("recipe", "ppo"),
+                                                                                 args.recipe))
+        counters.update({k: v for k, v in saved.items() if k not in ("split", "recipe")})
         step = load_checkpoint(ckpt_dir, model, optimizer)
         if step != counters["updates"]:
             raise SystemExit("--resume: checkpoint is at update %d but train_state.json says %d"
@@ -231,8 +270,8 @@ def _run(args, wb) -> int:
         for old in glob.glob(os.path.join(ckpt_dir, "step_*.pt")):
             if os.path.basename(old) != keep:
                 os.remove(old)
-        _atomic_json(state_path, {**counters, "split": {"train_states": args.train_states_list,
-                                                        "eval_states": args.eval_states_list}})
+        split = {"train_states": args.train_states_list, "eval_states": args.eval_states_list}
+        _atomic_json(state_path, {**counters, "recipe": args.recipe, "split": split})
 
     def evaluate(n_episodes, tag):
         key = str(n_episodes)
@@ -267,6 +306,8 @@ def _run(args, wb) -> int:
     ratio_checked = counters["updates"] > 0
 
     def check_ratio(m):
+        nonlocal ratio_checked
+        ratio_checked = True
         r = m["actor/ratio"]
         print("  [invariant] first micro batch ratio %.6f, approx kl %.5f (tolerance %g)"
               % (r, m["actor/approx_kl"], RATIO_TOLERANCE), flush=True)
@@ -312,9 +353,16 @@ def _run(args, wb) -> int:
         ep_logs = []
         t0 = time.time()
         for _ in range(n_this // n_envs):
+            if args.group_size > 1:
+                ve.set_attr("init_state_id", group_state_ids(n_envs, args.group_size, counters["rounds"]))
             eps = collect_round(model, ve, env_pre, env_post, prompts, chunk_h=args.chunk_h,
                                 horizon=args.episode_length, store=store, device=device,
                                 reset_seeds=train_reset_seeds(args.seed, counters["rounds"], n_envs))
+            for g in range(0, n_envs, args.group_size):
+                states = {e["init_state"] for e in eps[g:g + args.group_size]}
+                if len(states) != 1:
+                    raise RuntimeError("group of workers %d-%d started from states %s, not one"
+                                       % (g, g + args.group_size - 1, sorted(states)))
             counters["rounds"] += 1
             for e in eps:
                 counters["episodes"] += 1
@@ -327,38 +375,63 @@ def _run(args, wb) -> int:
             episodes.extend(eps)
         t_roll = time.time() - t0
 
-        adv, ret = compute_advantages(episodes, args.gamma, args.gae_lambda, normalize=True)
-        flat = flatten_episodes(episodes, reference_length=args.episode_length)
-        batch = {"old_logprobs": flat["old_logprobs"], "advantages": adv, "returns": ret,
-                 "prev_values": flat["prev_values"], "loss_mask_ratio": flat["loss_mask_ratio"]}
-        # RLinf trains on every decision slot of every episode, the masked ones after its end included.
+        # RLinf trains on every decision slot of every episode, the masked ones after its end (and, for GRPO, those
+        # of filtered groups) included.
         slots = len(episodes) * (args.episode_length // args.chunk_h)
-        recompute = make_recompute(model, store, flat, chunk_h=args.chunk_h, noise_level=args.noise_level,
-                                   device=device)
+        groups_kept = None
+        if args.adv_type == "gae":
+            train_eps = episodes
+            adv, ret = compute_advantages(episodes, args.gamma, args.gae_lambda, normalize=True)
+        else:
+            scores = episode_scores(episodes)
+            ep_adv = grpo_advantages(scores, args.group_size)
+            keep = (group_filter(scores, args.group_size, args.rewards_lower_bound, args.rewards_upper_bound)
+                    if args.filter_rewards else torch.ones(len(episodes) // args.group_size, dtype=torch.bool))
+            groups_kept = (int(keep.sum()), int(keep.numel()))
+            kept = [i for i in range(len(episodes)) if keep[i // args.group_size]]
+            train_eps = [episodes[i] for i in kept]
+            adv = torch.tensor([float(ep_adv[i]) for i in kept for _ in episodes[i]["rows"]], dtype=torch.float32)
+            ret = None
+        if train_eps:
+            flat = flatten_episodes(train_eps, reference_length=args.episode_length)
+            recompute = make_recompute(model, store, flat, chunk_h=args.chunk_h, noise_level=args.noise_level,
+                                       device=device, compute_values=with_critic)
+        else:  # every group filtered: RLinf still takes its optimiser steps on a zero gradient
+            flat = {"old_logprobs": torch.zeros(0), "prev_values": torch.zeros(0), "loss_mask_ratio": torch.zeros(0)}
+            recompute = None
+        batch = {"old_logprobs": flat["old_logprobs"], "advantages": adv,
+                 "loss_mask_ratio": flat["loss_mask_ratio"]}
+        if with_critic:
+            batch.update({"returns": ret, "prev_values": flat["prev_values"]})
         t1 = time.time()
         gen.manual_seed(int(args.seed) * 1_000_003 + counters["updates"])  # same stream whether or not resumed
         m = run_update(batch, ucfg, optimizer, params, recompute, gen,
                        on_first_micro_batch=None if ratio_checked else check_ratio, slots=slots)
-        ratio_checked = True
         t_upd = time.time() - t1
         counters["updates"] += 1
         counters["optimizer_steps"] += int(m["optimizer_steps"])
         n_succ = sum(int(e["success"]) for e in episodes)
-        rec = {"type": "train", "updates": counters["updates"], "episodes": counters["episodes"],
-               "env_steps": counters["env_steps"], "decisions": counters["decisions"],
+        rec = {"type": "train", "recipe": args.recipe, "updates": counters["updates"],
+               "episodes": counters["episodes"], "env_steps": counters["env_steps"], "decisions": counters["decisions"],
                "batch_episodes": len(episodes), "batch_rows": int(adv.numel()), "batch_slots": slots,
                "batch_success": n_succ / max(1, len(episodes)),
                "batch_mean_decisions": float(np.mean([e["decisions"] for e in episodes])),
-               "returns_mean": float(ret.mean()), "prev_values_mean": float(flat["prev_values"].mean()),
-               "explained_variance": explained_variance(flat["prev_values"], ret),
                "rollout_s": t_roll, "update_s": t_upd, "env_steps_per_s": sum(e["env_steps"] for e in episodes)
                / max(1e-9, t_roll), **{k.replace("/", "_"): v for k, v in m.items()}}
-        print("  [train] update %d ep %d succ %d/%d rows %d ratio %.3f clip %.3f kl %.4f vloss %.4g ev %s "
-              "grad %.3g steps %d roll %.0fs upd %.0fs"
+        if with_critic:
+            rec.update({"returns_mean": float(ret.mean()), "prev_values_mean": float(flat["prev_values"].mean()),
+                        "explained_variance": explained_variance(flat["prev_values"], ret)})
+            extra = "vloss %.4g ev %s" % (m["critic/value_loss"], "nan" if rec["explained_variance"] is None
+                                          else "%.3f" % rec["explained_variance"])
+        else:
+            rec.update({"groups_kept": groups_kept[0], "groups": groups_kept[1]})
+            extra = "groups %d/%d" % groups_kept
+        print("  [train] update %d ep %d succ %d/%d rows %d ratio %.3f clip %.3f kl %.4f %s grad %.3g steps %d "
+              "roll %.0fs upd %.0fs"
               % (counters["updates"], counters["episodes"], n_succ, len(episodes), adv.numel(),
-                 m["actor/ratio"], m["actor/clip_fraction"], m["actor/approx_kl"], m["critic/value_loss"],
-                 "nan" if rec["explained_variance"] is None else "%.3f" % rec["explained_variance"],
-                 m["actor/grad_norm"], m["optimizer_steps"], t_roll, t_upd), flush=True)
+                 m.get("actor/ratio", float("nan")), m.get("actor/clip_fraction", float("nan")),
+                 m.get("actor/approx_kl", float("nan")), extra, m["actor/grad_norm"], m["optimizer_steps"],
+                 t_roll, t_upd), flush=True)
         del store, flat, batch, recompute
         counters["elapsed"] = elapsed0 + time.time() - t_start
         save_all()

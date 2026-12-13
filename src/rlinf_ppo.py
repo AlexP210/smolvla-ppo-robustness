@@ -56,6 +56,25 @@ RLINF_DEFAULTS = {
     "episodes_per_update": 64,
 }
 
+# What each recipe sets, over RLINF_DEFAULTS. "ppo" is the quickstart above; "ppo_standard" is
+# libero_10_ppo_openpi.yaml (512 episodes = 64 envs x 8 rollout epochs per update). "grpo_standard" is
+# libero_10_grpo_openpi.yaml, which differs from the standard PPO file only in the GRPO keys (adv_type grpo, loss_type
+# actor, no value head, group_size 8, update_epoch 2, filter_rewards with bounds 0.1 and 0.9). RLinf publishes no
+# small GRPO configuration: "grpo" shrinks grpo_standard to 64 episodes per update the way RLinf's quickstart
+# shrinks the PPO one (global batch 2048 -> 256, micro batch 128 -> 64, actor lr 5e-6 -> 1e-6).
+_SMALL = {"episodes_per_update": 64, "global_batch_size": 256, "micro_batch_size": 64, "lr": 1.0e-6}
+_STANDARD = {"episodes_per_update": 512, "global_batch_size": 2048, "micro_batch_size": 128, "lr": 5.0e-6}
+_PPO = {"adv_type": "gae", "loss_type": "actor_critic", "group_size": 1, "update_epoch": 4, "filter_rewards": False,
+        "rewards_lower_bound": 0.1, "rewards_upper_bound": 0.9}
+_GRPO = {"adv_type": "grpo", "loss_type": "actor", "group_size": 8, "update_epoch": 2, "filter_rewards": True,
+         "rewards_lower_bound": 0.1, "rewards_upper_bound": 0.9}
+RECIPES = {
+    "ppo": {**_PPO, **_SMALL},
+    "ppo_standard": {**_PPO, **_STANDARD},
+    "grpo": {**_GRPO, **_SMALL},
+    "grpo_standard": {**_GRPO, **_STANDARD},
+}
+
 
 # losses ----------------------------------------------------------------------------------------------------------
 
@@ -224,19 +243,21 @@ def global_batch_plan(rows: int, global_batch_size: int, micro_batch_size: int, 
 # optimiser -------------------------------------------------------------------------------------------------------
 
 def build_adamw(model: torch.nn.Module, *, lr: float, value_lr: float, betas: Tuple[float, float], eps: float,
-                weight_decay: float) -> torch.optim.Optimizer:
+                weight_decay: float, with_critic: bool = True) -> torch.optim.Optimizer:
     """RLinf's two AdamW groups: every trainable parameter outside the value head at `lr`, the value head at
-    `value_lr`, both with the same betas and weight decay."""
+    `value_lr`, both with the same betas and weight decay. Without a critic (GRPO) there is one group, and a
+    trainable value head is an error."""
     actor, critic = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         (critic if "value_head" in name else actor).append(p)
-    if not actor or not critic:
-        raise RuntimeError("expected trainable actor and critic parameters, got %d and %d tensors"
-                           % (len(actor), len(critic)))
-    groups = [{"params": actor, "lr": lr, "betas": betas, "role": "actor"},
-              {"params": critic, "lr": value_lr, "betas": betas, "role": "critic"}]
+    if not actor or bool(critic) != with_critic:
+        raise RuntimeError("expected trainable actor parameters and %s, got %d and %d tensors"
+                           % ("critic parameters" if with_critic else "no critic parameters", len(actor), len(critic)))
+    groups = [{"params": actor, "lr": lr, "betas": betas, "role": "actor"}]
+    if with_critic:
+        groups.append({"params": critic, "lr": value_lr, "betas": betas, "role": "critic"})
     return torch.optim.AdamW(groups, eps=eps, weight_decay=weight_decay)
 
 
@@ -250,6 +271,7 @@ class UpdateConfig:
     value_clip: float
     huber_delta: float
     clip_grad: float
+    loss_type: str = "actor_critic"  # RLinf's loss_type: "actor_critic" (PPO) or "actor" (GRPO, no critic)
 
 
 def run_update(batch: dict, cfg: UpdateConfig, optimizer: torch.optim.Optimizer, params: Sequence[torch.Tensor],
@@ -257,16 +279,20 @@ def run_update(batch: dict, cfg: UpdateConfig, optimizer: torch.optim.Optimizer,
                on_first_micro_batch=None, slots: Optional[int] = None) -> Dict[str, float]:
     """RLinf's `run_training` over one rollout batch.
 
-    `batch` holds row-aligned CPU tensors `old_logprobs`, `advantages`, `returns`, `prev_values` ([N] each) and
+    `batch` holds row-aligned CPU tensors `old_logprobs`, `advantages`, and for `loss_type` "actor_critic"
+    `returns`, `prev_values` ([N] each), and
     optionally `loss_mask_ratio` ([N], RLinf's per-row trajectory weight, see `aggregate_loss`). `slots` is the
     number of trajectory slots the rows sit in (default N), see `global_batch_plan`.
-    `recompute(rows)` returns the current `(logprobs [n], values [n])` for those row indices, with gradients.
+    `recompute(rows)` returns the current `(logprobs [n], values [n] or None)` for those row indices, with
+    gradients.
     Each micro batch's loss is its own mean scaled by its rows' share of the global batch's slots, so the
     accumulated gradient is RLinf's mean over all the global batch's slots; the gradient is clipped to `clip_grad`
     and the optimiser steps once per global batch, or skips the step when the gradient norm is not finite.
     `on_first_micro_batch(metrics)` sees the first micro batch's metrics (used to check the ratio is 1 before
     any step).
     """
+    if cfg.loss_type not in ("actor_critic", "actor"):
+        raise ValueError("loss_type must be actor_critic or actor, got %r" % cfg.loss_type)
     n_rows = int(batch["old_logprobs"].shape[0])
     weights = batch.get("loss_mask_ratio")
     sums: Dict[str, float] = {}
@@ -290,13 +316,18 @@ def run_update(batch: dict, cfg: UpdateConfig, optimizer: torch.optim.Optimizer,
             for rows in micro_batches:
                 logprobs, values = recompute(rows)
                 dev = logprobs.device
-                loss, m = actor_critic_loss(
-                    logprobs.float(), batch["old_logprobs"][rows].to(dev).float(),
-                    batch["advantages"][rows].to(dev).float(), values.float(),
-                    batch["returns"][rows].to(dev).float(), batch["prev_values"][rows].to(dev).float(),
-                    clip_ratio_low=cfg.clip_ratio_low, clip_ratio_high=cfg.clip_ratio_high,
-                    value_clip=cfg.value_clip, huber_delta=cfg.huber_delta,
-                    loss_mask_ratio=None if weights is None else weights[rows].to(dev).float())
+                lmr = None if weights is None else weights[rows].to(dev).float()
+                if cfg.loss_type == "actor":
+                    loss, m = ppo_actor_loss(logprobs.float(), batch["old_logprobs"][rows].to(dev).float(),
+                                             batch["advantages"][rows].to(dev).float(), cfg.clip_ratio_low,
+                                             cfg.clip_ratio_high, lmr)
+                else:
+                    loss, m = actor_critic_loss(
+                        logprobs.float(), batch["old_logprobs"][rows].to(dev).float(),
+                        batch["advantages"][rows].to(dev).float(), values.float(),
+                        batch["returns"][rows].to(dev).float(), batch["prev_values"][rows].to(dev).float(),
+                        clip_ratio_low=cfg.clip_ratio_low, clip_ratio_high=cfg.clip_ratio_high,
+                        value_clip=cfg.value_clip, huber_delta=cfg.huber_delta, loss_mask_ratio=lmr)
                 if first:
                     first = False
                     if on_first_micro_batch is not None:
