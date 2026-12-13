@@ -96,7 +96,7 @@ def test_buffer_roundtrip_and_success_flags():
     leaves = flatten_raw(raw)
     _check(set(leaves) == {"pixels/image", "agent_pos"}, "flatten keys")
     _check(set(unflatten_raw(leaves)["pixels"]) == {"image"}, "unflatten structure")
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         buf = OgpoBuffer(d, 10, FD, SD, N, H, 5, 6, raw, device="cpu")
         lv = {"pixels/image": np.arange(2 * 48, dtype=np.uint8).reshape(2, 4, 4, 3),
               "agent_pos": np.ones((2, 8), np.float32)}
@@ -113,6 +113,7 @@ def test_buffer_roundtrip_and_success_flags():
         _check(buf.success_ids().tolist() == [int(rows[0])], "only the matching episode joins the success buffer")
         ids, batch = buf.sample_success(3)
         _check(ids.tolist() == [int(rows[0])] * 3 and batch["feat"].shape[0] == 3, "success sampling")
+        del buf  # release the memory-mapped files before the directory is removed (network filesystem)
 
 
 if __name__ == "__main__":
