@@ -207,7 +207,8 @@ def set_egl_device_from_cuda_visible() -> None:
 @torch.no_grad()
 def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episode_ids: Sequence[int],
              n_candidates: int, chunk_h: int, horizon: int, policy_seed: int, env_seed: int, device,
-             candidate_chunk: Optional[int] = None, init_states: Optional[Sequence[int]] = None) -> List[dict]:
+             candidate_chunk: Optional[int] = None, init_states: Optional[Sequence[int]] = None,
+             sample_fn=None, select_fn=None) -> List[dict]:
     """Run the given episode ids, `ve.num_envs` at a time. mode is 'base' (candidate 0) or 'steered' (argmax).
 
     Episode i starts from `init_states[i % len(init_states)]` (default `i % 50`). The workers must hold the full
@@ -218,7 +219,7 @@ def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episod
         from env_libero import adapt_observation
     if mode not in ("base", "steered"):
         raise ValueError("mode must be 'base' or 'steered'")
-    if mode == "steered" and critic is None:
+    if mode == "steered" and critic is None and select_fn is None:
         raise ValueError("steered evaluation needs a critic")
     n_envs = ve.num_envs
     use_cuda = torch.device(device).type == "cuda"
@@ -243,10 +244,15 @@ def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episod
             gen = torch.Generator(device="cpu")
             gen.manual_seed(int(policy_seed) * 1000003 + rnd * 10007 + t)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
-                res = sample_candidates(model, obs, n_cand, chunk_h, base_noise=base_noise, generator=gen,
-                                        candidate_chunk=candidate_chunk)
+                if sample_fn is not None:
+                    res = sample_fn(obs, n_cand, chunk_h, base_noise, gen)
+                else:
+                    res = sample_candidates(model, obs, n_cand, chunk_h, base_noise=base_noise, generator=gen,
+                                            candidate_chunk=candidate_chunk)
             if mode == "base":
                 idx = torch.zeros(n_envs, dtype=torch.long, device=res["candidates"].device)
+            elif select_fn is not None:
+                idx = select_fn(res, gen)
             else:
                 idx, _ = critic.select(res["features"], res["state"], res["candidates"])
             out = step_chunk(ve, model, res, idx, env_post, chunk_h, frozen=finished)
