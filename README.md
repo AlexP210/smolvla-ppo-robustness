@@ -1,6 +1,18 @@
 # Robustness of Vision-Language-Action Models through Reinforcement Learning Post-Training
 
-## This branch: QC best-of-N steering of a frozen SmolVLA (LIBERO-10 task 2)
+## Q-chunking results on LIBERO-10
+
+Mean success at roughly 800 training episodes over three seeds, with 100 paired evaluation episodes per seed. The task 2 seed 0 evaluation uses the episode-801 checkpoint. Gains are percentage points, calculated before rounding.
+
+| Task | Mean base → critic-steered | Mean gain | Seed 0 gain | Seed 1 gain | Seed 2 gain |
+|---|---:|---:|---:|---:|---:|
+| 0 | 34.0% → 51.7% | +17.7 | +1 | +18 | +34 |
+| 2 | 60.7% → 86.3% | +25.7 | +34 | +21 | +22 |
+| 5 | 73.0% → 77.3% | +4.3 | +2 | +4 | +7 |
+
+Task 0 seeds 1 and 2 and all task 2 seeds had nominal paired sign-test p-values below 0.05. Task 5 gains were positive across seeds, with p-values from 0.28 to 0.86. The same hyperparameters were used on all three tasks after tuning on task 2. The different gains suggest that Q-chunking may be sensitive to task-specific tuning. Training success rose late on several seeds, so extending the 800-episode budget could help. The experiment ends at that budget. [Full per-seed results and training trends](./docs/QC_BEST_OF_N.md#three-task-matrix)
+
+## Initial task 2 seed 0 run
 
 SmolVLA (`HuggingFaceVLA/smolvla_libero`) stays frozen. At every decision it samples 16 action chunks, a critic ensemble trained off-policy on a replay buffer picks the best one, and the first 10 actions run. Reward is the sparse success flag; no policy weights change, so this is a steered policy, not a better VLA. The task is `libero_10` task 2, "turn on the stove and put the moka pot on it". Settings: UTD 4, 16 candidates, chunk length 10, 3 simulator envs, 801 training episodes (about 220,000 environment steps, 2.4 h), seed 0. Details and settings: [docs/QC_BEST_OF_N.md](./docs/QC_BEST_OF_N.md).
 

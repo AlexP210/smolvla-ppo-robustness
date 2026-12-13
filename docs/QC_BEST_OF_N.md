@@ -1,4 +1,4 @@
-# QC best-of-N steering of a frozen SmolVLA: GPU 2 run (LIBERO-10 task 2)
+# Q-chunking with a frozen SmolVLA on LIBERO-10
 
 Date of the run: 12 Dec 2026. Branch `feature/qc-best-of-n`. Raw outputs: `/user_data/akram/smolvla-ppo-robustness/runs/qc_bon/full_gpu2_utd4/` (metrics, eval JSONs, `critic.pt`, `buffer.pt`) and `.../final_eval_ep801/`. Weights and Biases project `smolvla-qc-bon`, runs `full_gpu2_utd4_a1` and `final_eval_ep801`.
 
@@ -33,11 +33,13 @@ Paired evaluation, base = candidate 0 with the same initial state and noise, ste
 
 Success of the training episodes (these include 10% random-candidate exploration, so they run below the deterministic evaluation): warm-up 0.63 (n=100); steered episodes 1-100 0.65, 101-200 0.84, 201-300 0.83, 301-400 0.79, 401-500 0.84, 501-600 0.85, 601-700 0.92.
 
+Training success figures exclude warm-up. Each point averages a complete window of 50 steered episodes and is plotted at the environment step of the last episode in that window.
+
 ## Caveats (read before citing any number)
 
 - **Same initial states.** The evaluation states 0-49 are the states the training episodes start from. Noise differs between training and evaluation, but the critic may have learned state-specific preferences. The held-out run below shows a smaller but significant gain (72 to 89) on states never trained on.
 - **A steered policy, not a better VLA.** The weights are unchanged. The gain belongs to SmolVLA plus the critic.
-- **One seed, one task, one run.** No replication, no UTD comparison, no other task.
+- **Initial experiment.** This section describes the earlier task-2 seed-0 run. The matrix below includes the other seeds and tasks.
 - **The base number moves with the sample.** 0.667 (48 states) and 0.62 (100 episodes) are both this task's base rate under this evaluator. Do not compare with the docs' 4-5 out of 10 screens without matching the sample.
 
 ## Diagnostics on the saved buffer (episode-490 snapshot; CPU, in `runs/qc_bon/diag/`)
@@ -74,4 +76,43 @@ Offline CPU analysis (`runs/qc_bon/diag/`; the episode-490 outputs are in `diag/
 
 ## Not done
 
-Evaluation of the held-out model on its 40 training states, a clean UTD ablation at matched env count and a second seed, other tasks, distillation into the weights.
+Evaluation of the held-out model on its 40 training states, a clean UTD ablation at matched env count, and distillation into the weights.
+
+## Three-task results at roughly 800 training episodes
+
+Each mean weights three seeds equally. Each seed contributes 100 paired evaluation episodes. Task 2 seed 0 used the episode-801 checkpoint. Gains are calculated from the original counts and expressed in percentage points.
+
+| Task | Mean base | Mean critic-steered | Mean gain | Seed 0 | Seed 1 | Seed 2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 34.0% | 51.7% | +17.7 | +1 | +18 | +34 |
+| 2 | 60.7% | 86.3% | +25.7 | +34 | +21 | +22 |
+| 5 | 73.0% | 77.3% | +4.3 | +2 | +4 | +7 |
+
+Task 0 seeds 1 and 2 show nominal paired gains (p = 0.0247 and p = 3.1 × 10⁻⁷). All task 2 gains are nominally significant (p ≤ 0.0013). All task 5 gains are positive (p = 0.856, 0.585 and 0.281, respectively). After Holm correction across the nine seed-level sign tests, task 0 seed 2 and all task 2 seeds remain below 0.05. These are within-seed tests on paired episode outcomes with two draws per initial state.
+
+We tuned Q-chunking on task 2 and used those hyperparameters unchanged on tasks 0 and 5. The weaker task 5 gains and the spread across task 0 seeds suggest sensitivity to task-specific tuning. A per-task tuning ablation would be needed to isolate that effect.
+
+Mean training success over seeds increased between episodes 401–500 and 701–800 on task 0 (38.0% → 52.7%), task 2 (79.3% → 86.0%) and task 5 (60.3% → 76.0%). The late improvement was uneven. For example, task 0 seed 1 increased from 63% to 70% across the last two 100-episode blocks, while task 5 seed 2 moved from 81% to 78%. The curves suggest room for further improvement in some runs. The roughly 800-episode limit leaves performance beyond that point unmeasured.
+
+<!-- BEGIN GENERATED MATRIX -->
+
+## Three-task matrix
+
+Each final evaluation uses 50 initial states with two noise draws per state. Parentheses show 95% Wilson intervals. Flips count fail-to-success and success-to-fail pairs, followed by the two-sided exact sign-test p-value. The warm-up column is the observed training baseline over the first 100 episodes.
+
+| Task | Seed | Episodes trained | Warm-up | Base | Steered | Flips and p |
+|---|---:|---:|---:|---|---|---|
+| 2 | 0 | 801 | 63/100 | 62/100 (52%–71%) | 96/100 (90%–98%) | 36/2, p=5.4e-09 |
+| 2 | 1 | 800 | 62/100 | 63/100 (53%–72%) | 84/100 (76%–90%) | 28/7, p=0.000508 |
+| 2 | 2 | 800 | 57/100 | 57/100 (47%–66%) | 79/100 (70%–86%) | 33/11, p=0.00126 |
+| 5 | 0 | 800 | 80/100 | 72/100 (63%–80%) | 74/100 (65%–82%) | 16/14, p=0.856 |
+| 5 | 1 | 800 | 77/100 | 72/100 (63%–80%) | 76/100 (67%–83%) | 17/13, p=0.585 |
+| 5 | 2 | 800 | 75/100 | 75/100 (66%–82%) | 82/100 (73%–88%) | 19/12, p=0.281 |
+| 0 | 0 | 800 | 36/100 | 35/100 (26%–45%) | 36/100 (27%–46%) | 19/18, p=1 |
+| 0 | 1 | 800 | 48/100 | 39/100 (30%–49%) | 57/100 (47%–66%) | 38/20, p=0.0247 |
+| 0 | 2 | 800 | 40/100 | 28/100 (20%–37%) | 62/100 (52%–71%) | 40/6, p=3.1e-07 |
+
+Validated evaluations: **9/9**.
+
+Raw artifacts are under `/user_data/akram/smolvla-ppo-robustness/runs/qc_bon`. Figures are under `/user_data/akram/smolvla-ppo-robustness/runs/qc_bon/figures`.
+<!-- END GENERATED MATRIX -->
