@@ -28,7 +28,7 @@ import json
 
 SCHEMA = "perturbation_v1"
 SPLITS = ("nominal", "seen", "unseen")
-FAMILIES = ("visual", "spatial")
+FAMILIES = ("visual", "spatial", "dynamics", "language")
 SEVERITIES = (0, 1, 2, 3)
 RANDOMNESS = ("episode", "observation")
 
@@ -38,7 +38,7 @@ COMBINED = "combined"
 
 # Where in the pipeline a perturbation is applied. "image" runs on the camera tensors after the LIBERO
 # processor. "reset" runs inside the simulator worker after the stored initial state is loaded.
-STAGES = ("image", "reset")
+STAGES = ("image", "reset", "instruction")
 
 CM = 0.01
 MAX_SHIFT_M = 0.10  # no object is moved farther than this, whatever the severity
@@ -134,6 +134,47 @@ REGISTRY = {
             "lateral_offset_m": {"signed": False, **_bands(
                 [(8 * CM, 10 * CM), (6 * CM, 8 * CM), (4 * CM, 6 * CM)],
                 [(2 * CM, 4 * CM), (1 * CM, 2 * CM), (0.0, 1 * CM)])},
+        },
+    },
+    # Blur, mass, damping, and language: see docs/PERTURBATIONS_BLUR_DYNAMICS_LANGUAGE.md for units and ranges.
+    "blur": {
+        "family": "visual", "stage": "image", "randomness": "episode", "descending": False,
+        "params": {
+            "sigma_px": {"signed": False, **_bands(
+                [(0.15, 0.30), (0.30, 0.45), (0.45, 0.60)],
+                [(0.60, 1.00), (1.00, 1.50), (1.50, 2.00)])},
+        },
+    },
+    "object_mass_heavy": {
+        "family": "dynamics", "stage": "reset", "randomness": "episode", "descending": False,
+        "params": {
+            "factor": {"signed": False, **_bands(
+                [(1.10, 1.40), (1.40, 1.80), (1.80, 2.50)],
+                [(2.50, 6.00), (6.00, 15.0), (15.0, 40.0)])},
+        },
+    },
+    "object_mass_light": {
+        "family": "dynamics", "stage": "reset", "randomness": "episode", "descending": True,
+        "params": {
+            "factor": {"signed": False, **_bands(
+                [(0.50, 0.80), (0.30, 0.50), (0.10, 0.30)],
+                [(0.03, 0.10), (0.01, 0.03), (0.001, 0.01)])},
+        },
+    },
+    "joint_damping": {
+        "family": "dynamics", "stage": "reset", "randomness": "episode", "descending": False,
+        "params": {
+            "factor": {"signed": False, **_bands(
+                [(1.5, 2.5), (2.5, 4.0), (4.0, 6.0)],
+                [(6.0, 30.0), (30.0, 180.0), (180.0, 1000.0)])},
+        },
+    },
+    "language": {
+        "family": "language", "stage": "instruction", "randomness": "episode", "descending": False,
+        "params": {
+            "tier": {"signed": False, "integer": True, **_bands(
+                [(1, 1), (1, 2), (2, 2)],
+                [(3, 3), (3, 4), (4, 4)])},
         },
     },
 }

@@ -18,9 +18,11 @@ from __future__ import annotations
 import torch
 
 try:
+    from .perturbation_blur import gaussian_blur
     from . import perturbation_sample as sample
     from . import perturbation_spec as spec_module
 except ImportError:
+    from perturbation_blur import gaussian_blur
     import perturbation_sample as sample
     import perturbation_spec as spec_module
 
@@ -121,6 +123,8 @@ def apply_params(image: torch.Tensor, params: dict, camera_index: int = 0) -> to
         return add_gaussian_noise(image, params["sigma"], camera_seed(params["pixel_seed"], camera_index))
     if name == "distractor_burst":
         return add_distractor_burst(image, params, params["decision"])
+    if name == "blur":
+        return gaussian_blur(image, params["sigma_px"])
     return image
 
 

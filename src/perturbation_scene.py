@@ -22,8 +22,10 @@ from __future__ import annotations
 import numpy as np
 
 try:
+    from . import perturbation_dynamics as dynamics
     from .perturbation_spec import COMBINED, MAX_SHIFT_M
 except ImportError:
+    import perturbation_dynamics as dynamics
     from perturbation_spec import COMBINED, MAX_SHIFT_M
 
 # A moved object must stay at least this far, in the table plane, from every other object. The grocery items in
@@ -49,7 +51,7 @@ LINE_FRACTIONS = (0.5, 0.4, 0.6, 0.3, 0.7)
 # The scene camera that produces the main image the policy sees.
 CAMERA_NAME = "agentview"
 
-SCENE_ORDER = ("target_shift", "receptacle_shift", "obstacle", "camera_pose")
+SCENE_ORDER = dynamics.ORDER + ("target_shift", "receptacle_shift", "obstacle", "camera_pose")
 
 
 def goal_names(env):
@@ -134,6 +136,9 @@ def _restore_edits(env, cache):
         elif key[0] == "camera":
             env.sim.model.cam_pos[key[1]] = original[0]
             env.sim.model.cam_quat[key[1]] = original[1]
+            restored = True
+        elif key[0] == "field":
+            dynamics.restore_field(env.sim.model, key, original)
             restored = True
         del cache[key]
     if restored:
@@ -262,7 +267,7 @@ def _camera_pose(env, part, cache):
 
 
 HANDLERS = {"target_shift": _target_shift, "receptacle_shift": _receptacle_shift, "obstacle": _obstacle,
-            "camera_pose": _camera_pose}
+            "camera_pose": _camera_pose, **dynamics.HANDLERS}
 
 
 def apply_reset_params(env, params, cache):

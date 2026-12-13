@@ -106,6 +106,8 @@ def _draw_values(rng, spec):
         values["dy_m"] = float(values["distance_m"] * np.sin(angle))
     elif name == "obstacle":
         values["side"] = 1 if rng.random() < 0.5 else -1
+    elif name == "language":
+        values["variant_draw"] = int(rng.integers(0, 1 << 30))
     return values
 
 
