@@ -5,12 +5,14 @@
 # before. Jobs whose log.txt already has DONE are skipped.
 # usage: rlinf_queue.sh GPU RUNS_ROOT JOBS_FILE [DEADLINE_HOURS_PER_JOB]
 #   JOBS_FILE: one job per line, "<run name> <train_rlinf_ppo.py flags...>"; blank lines and # comments ignored.
-#   env: as rlinf_supervisor.sh (PY, BASE_POLICY, NUM_ENVS, CUDA_DEVICES, EGL_DEVICE, MIN_FREE_MIB, TEE).
+#   env: as rlinf_supervisor.sh (PY, BASE_POLICY, NUM_ENVS, CUDA_DEVICES, EGL_DEVICE, MIN_FREE_MIB, TEE), plus
+#        WORKER, this worker's name in the claims (default: GPU). Give each worker its own when two share a card.
 set -u
 GPU=$1; ROOT=$2; JOBS=$3; HOURS=${4:-14}
 HERE=$(cd "$(dirname "$0")" && pwd)
+WORKER=${WORKER:-$GPU}
 mkdir -p "$ROOT/.claims"
-say() { echo "$(date '+%F %T') [queue gpu $GPU] $*" | tee -a "$ROOT/queue.log"; }
+say() { echo "$(date '+%F %T') [queue $WORKER on gpu $GPU] $*" | tee -a "$ROOT/queue.log"; }
 done_job() { grep -q "^DONE" "$ROOT/$1/log.txt" 2>/dev/null; }
 run_job() {
   local name=$1; shift
@@ -20,10 +22,10 @@ run_job() {
   else say "gave up on $name, see $ROOT/$name/supervisor.log"; fi
 }
 mapfile -t LINES < <(grep -v -E '^\s*(#|$)' "$JOBS")
-# Unfinished jobs this GPU claimed before a restart.
+# Unfinished jobs this worker claimed before a restart.
 for line in "${LINES[@]}"; do
   read -r name flags <<< "$line"
-  if [ "$(cat "$ROOT/.claims/$name/gpu" 2>/dev/null)" = "$GPU" ] && ! done_job "$name"; then
+  if [ "$(cat "$ROOT/.claims/$name/gpu" 2>/dev/null)" = "$WORKER" ] && ! done_job "$name"; then
     # shellcheck disable=SC2086
     run_job "$name" $flags
   fi
@@ -32,7 +34,7 @@ for line in "${LINES[@]}"; do
   read -r name flags <<< "$line"
   done_job "$name" && continue
   mkdir "$ROOT/.claims/$name" 2>/dev/null || continue
-  echo "$GPU" > "$ROOT/.claims/$name/gpu"
+  echo "$WORKER" > "$ROOT/.claims/$name/gpu"
   # shellcheck disable=SC2086
   run_job "$name" $flags
 done
