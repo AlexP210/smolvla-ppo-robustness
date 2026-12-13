@@ -14,6 +14,10 @@ How to read the graphs:
 - The bars are the final 100-episode paired evaluation only.
 - Regenerate with `python scripts/plot_qc_results.py RUN_DIR FINAL_EVAL_DIR docs/figures`.
 
+## RLinf PPO on the same tasks (in progress)
+
+The PPO arm of the method comparison is RLinf's published LIBERO PPO recipe (its 64-episode quickstart configuration), ported to SmolVLA. It runs on QC's tasks (`libero_10` 2, 5 and 0), with QC's 800-episode budget and QC's paired evaluation. Entry point: `src/train_rlinf_ppo.py`. Settings, deviations from RLinf and how to run it: [docs/RLINF_PPO.md](./docs/RLINF_PPO.md). No results yet.
+
 
 This repository is a course research project on reinforcement-learning post-training for vision-language-action (VLA) policies. The training code is the history of [smolvla_flow_rl](https://github.com/mturan33/smolvla_flow_rl) (Mehmet Turan Yardimci). The upstream README is preserved, unmodified, in [README_UPSTREAM.md](./README_UPSTREAM.md). The tag `flow-rl-baseline` is that upstream commit, `c161af2100610cf9f411bce23ad57180eb771d44`, before the documentation and CI added for this project.
 

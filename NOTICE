@@ -35,6 +35,17 @@ exactly one copyright line, the one reproduced above, and no further attribution
 after a separate Apache licensed project: it imports that project as a dependency, which creates no obligation
 here, and this repository imports nothing from it.
 
+A fifth file, src/rlinf_ppo.py, is a derivative work of a later RLinf revision: commit
+5f0fa979a9da2e75e73cc0f50c112f6ab8528954, dated 2026-12-12. It ports RLinf's embodied PPO update as RLinf runs it
+for LIBERO, from rlinf/algorithms/losses.py, rlinf/algorithms/advantages.py, rlinf/algorithms/utils.py,
+rlinf/workers/actor/embodied_fsdp_actor_worker.py and rlinf/hybrid_engines/fsdp/fsdp_model_manager.py, and takes
+its default hyperparameters from examples/embodiment/config/libero_spatial_ppo_openpi_quickstart.yaml. It carries a
+notice of modification under Section 4(b) and retains the copyright line under Section 4(c). Each of the five
+upstream source files carries exactly that one copyright line, "Copyright 2025 The RLinf Authors.", and no other
+attribution notice; the configuration file carries none. Section 4(d) still does not apply: the distribution root
+at that commit has no NOTICE, AUTHORS or COPYRIGHT file. tests/test_rlinf_ppo.py reads the same five functions out
+of an RLinf checkout to check the port against them, and redistributes none of their text.
+
 --------------------------------------------------------------------------------
 LeRobot
 Copyright 2025 HuggingFace Inc. team. All rights reserved.
