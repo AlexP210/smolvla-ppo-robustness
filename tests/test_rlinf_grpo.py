@@ -92,25 +92,59 @@ def test_group_state_ids():
         raise SystemExit("group_state_ids accepted 12 workers in groups of 8")
 
 
+def _scalar(text):
+    text = text.split(" #")[0].strip().strip("'\"")
+    if text in ("True", "False", "true", "false"):
+        return text.lower() == "true"
+    for cast in (int, float):
+        try:
+            return cast(text)
+        except ValueError:
+            pass
+    return text
+
+
+def _flat_yaml(path):
+    """The scalar `key: value` lines of a block-style YAML file, keyed by dotted path. PyYAML is not a declared
+    dependency, and RLinf's configuration files only need this much: nested mappings of scalars (list items and
+    interpolations are kept as text or skipped)."""
+    out, stack = {}, []
+    with open(path) as fh:
+        for line in fh:
+            body = line.split("#")[0].rstrip() if line.lstrip().startswith("#") else line.rstrip()
+            if not body.strip() or body.lstrip().startswith("-") or ":" not in body:
+                continue
+            indent = len(body) - len(body.lstrip())
+            key, _, value = body.strip().partition(":")
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            if value.strip():
+                out[".".join([k for _, k in stack] + [key])] = _scalar(value)
+            else:
+                stack.append((indent, key))
+    return out
+
+
 def test_recipes_match_rlinf_configs():
     if not os.path.isdir(CONFIGS):
         print("skip test_recipes_match_rlinf_configs: no RLinf checkout at %s" % RLINF_PATH)
         return
-    import yaml
 
     def load(name):
-        with open(os.path.join(CONFIGS, name + ".yaml")) as fh:
-            return yaml.safe_load(fh)
+        return _flat_yaml(os.path.join(CONFIGS, name + ".yaml"))
 
     def view(cfg):
-        a, t, o = cfg["algorithm"], cfg["env"]["train"], cfg["actor"]
-        out = {"episodes_per_update": t["total_num_envs"] * t["rollout_epoch"],
-               "global_batch_size": o["global_batch_size"], "micro_batch_size": o["micro_batch_size"],
-               "lr": o["optim"]["lr"]}
+        need = ["env.train.total_num_envs", "env.train.rollout_epoch", "actor.global_batch_size",
+                "actor.micro_batch_size", "actor.optim.lr"]
+        missing = [k for k in need if k not in cfg]
+        _check(not missing, "RLinf configuration lacks %s" % missing)
+        out = {"episodes_per_update": cfg["env.train.total_num_envs"] * cfg["env.train.rollout_epoch"],
+               "global_batch_size": cfg["actor.global_batch_size"], "micro_batch_size": cfg["actor.micro_batch_size"],
+               "lr": cfg["actor.optim.lr"]}
         for k in ("adv_type", "loss_type", "group_size", "update_epoch", "filter_rewards", "rewards_lower_bound",
                   "rewards_upper_bound"):
-            if k in a:
-                out[k] = a[k]
+            if "algorithm." + k in cfg:
+                out[k] = cfg["algorithm." + k]
         return out
 
     for recipe, name in (("ppo_standard", "libero_10_ppo_openpi"), ("grpo_standard", "libero_10_grpo_openpi")):
