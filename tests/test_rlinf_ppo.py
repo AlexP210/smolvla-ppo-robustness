@@ -38,7 +38,7 @@ def _close(a, b, tol=1e-6):
 def _rlinf_functions():
     """RLinf's functions by name, executed from source with their decorators removed, or None."""
     files = {
-        "rlinf/utils/utils.py": ("_reduce_mean", "_reduce_sum", "masked_mean"),
+        "rlinf/utils/utils.py": ("_reduce_mean", "_reduce_sum", "masked_mean", "masked_mean_ratio"),
         "rlinf/algorithms/utils.py": ("resolve_clip_ratio_c", "huber_loss", "safe_normalize"),
         "rlinf/algorithms/losses.py": ("_aggregate_loss", "compute_ppo_actor_loss", "compute_ppo_critic_loss"),
         "rlinf/algorithms/advantages.py": ("compute_gae_advantages_and_returns",),
@@ -49,7 +49,7 @@ def _rlinf_functions():
           "Callable": __import__("typing").Callable, "Any": __import__("typing").Any,
           "TYPE_CHECKING": False,
           "compute_critic_explained_variance_stats": lambda **kw: {},
-          "masked_mean_ratio": None, "masked_reduce": None, "apply_importance_sampling_correction": None,
+          "masked_reduce": None, "apply_importance_sampling_correction": None,
           "kl_penalty": None}
     for rel, names in files.items():
         tree = ast.parse(open(os.path.join(RLINF_PATH, rel)).read())
@@ -99,6 +99,47 @@ def test_parity_with_rlinf_losses():
     _check(_close(c2, c_ref2), "critic loss in the linear Huber regime")
     _check(_close(huber_loss(ret, 1.0), rl["huber_loss"](ret, 1.0)), "huber")
     _check(_close(safe_normalize(ret), rl["safe_normalize"](ret, mask)), "safe_normalize")
+
+
+def test_parity_with_rlinf_trajectory_weighting():
+    """RLinf's loss over a padded slot grid (masked slots after each trajectory's end, `loss_mask_ratio` = trajectory
+    length / reference length) equals the port's loss over the valid rows, rescaled from rows to slots as
+    run_update does."""
+    rl = _rlinf_functions()
+    if rl is None:
+        print("skip test_parity_with_rlinf_trajectory_weighting: no RLinf checkout at %s" % RLINF_PATH)
+        return
+    g = torch.Generator().manual_seed(2)
+    horizon, chunk = 6, 10
+    env_steps = [60, 23, 41, 60, 7]  # failures run the full 60 steps; successes end inside a chunk
+    n_slots = horizon * len(env_steps)
+    mask = torch.zeros(horizon, len(env_steps), dtype=torch.bool)
+    lmr = torch.zeros(horizon, len(env_steps))
+    for b, L in enumerate(env_steps):
+        mask[:math.ceil(L / chunk), b] = True
+        lmr[:, b] = L / float(horizon * chunk)
+    logp = torch.randn(horizon, len(env_steps), generator=g) * 3
+    old = logp + torch.randn(horizon, len(env_steps), generator=g) * 0.3
+    adv = torch.randn(horizon, len(env_steps), generator=g)
+    values = torch.randn(horizon, len(env_steps), generator=g)
+    prev = values + torch.randn(horizon, len(env_steps), generator=g) * 0.5
+    ret = torch.randn(horizon, len(env_steps), generator=g) * 4
+    flat = lambda t: t.reshape(-1)  # noqa: E731
+    a_ref, _ = rl["compute_ppo_actor_loss"](logprobs=flat(logp), old_logprobs=flat(old), clip_ratio_low=0.2,
+                                            clip_ratio_high=0.2, advantages=flat(adv), loss_mask=flat(mask),
+                                            loss_agg_func=rl["masked_mean"], loss_mask_ratio=flat(lmr))
+    c_ref, _ = rl["compute_ppo_critic_loss"](values=flat(values), returns=flat(ret), prev_values=flat(prev),
+                                             value_clip=0.2, huber_delta=10.0, loss_mask=flat(mask),
+                                             loss_agg_func=rl["masked_mean"], loss_mask_ratio=flat(lmr))
+    v = flat(mask)
+    share = int(v.sum()) / n_slots
+    a, _ = ppo_actor_loss(flat(logp)[v], flat(old)[v], flat(adv)[v], 0.2, 0.2, flat(lmr)[v])
+    c, _ = ppo_critic_loss(flat(values)[v], flat(ret)[v], flat(prev)[v], 0.2, 10.0, flat(lmr)[v])
+    _check(_close(a * share, a_ref, 1e-5), "weighted actor loss %s vs RLinf %s" % (a * share, a_ref))
+    _check(_close(c * share, c_ref, 1e-5), "weighted critic loss %s vs RLinf %s" % (c * share, c_ref))
+    # Every trajectory counts the same: the weighted sum over one trajectory's rows is its mean times its slots.
+    x = torch.arange(1.0, 4.0)
+    _check(_close((x / (3 / 6.0)).sum() / 6, x.mean()), "per-trajectory mean")
 
 
 def test_parity_with_rlinf_gae():
@@ -153,14 +194,24 @@ def test_chunk_logprob_crops_executed_actions():
 
 def test_global_batch_plan():
     g = torch.Generator().manual_seed(0)
-    for rows, gbs, mbs in ((3000, 256, 64), (100, 256, 64), (513, 256, 100), (7, 2, 3)):
-        plan = global_batch_plan(rows, gbs, mbs, g)
-        _check(len(plan) == max(1, rows // gbs), "number of global batches for %d rows" % rows)
-        seen = torch.cat([m for gb in plan for m in gb])
-        _check(sorted(seen.tolist()) == list(range(rows)), "every row exactly once")
-        _check(all(m.numel() <= mbs for gb in plan for m in gb), "micro batch bound")
-        sizes = [sum(m.numel() for m in gb) for gb in plan]
-        _check(max(sizes) - min(sizes) <= 1, "global batches balanced: %s" % sizes)
+    for rows, slots, gbs, mbs in ((3000, None, 256, 64), (100, None, 256, 64), (513, None, 256, 100),
+                                  (7, None, 2, 3), (2370, 3328, 256, 64), (5, 3328, 256, 64), (0, 512, 256, 64)):
+        plan = global_batch_plan(rows, gbs, mbs, g, slots)
+        n_slots = rows if slots is None else slots
+        _check(len(plan) == max(1, n_slots // gbs), "number of global batches for %d slots" % n_slots)
+        seen = [int(i) for micro, _ in plan for m in micro for i in m]
+        _check(sorted(seen) == list(range(rows)), "every row exactly once")
+        _check(all(m.numel() <= mbs for micro, _ in plan for m in micro), "micro batch bound")
+        _check(all(m.numel() > 0 for micro, _ in plan for m in micro), "no empty micro batch")
+        sizes = [s for _, s in plan]
+        _check(sum(sizes) == n_slots and max(sizes) - min(sizes) <= 1, "global batches balanced: %s" % sizes)
+    _check(len(global_batch_plan(2370, 256, 64, g, 3328)) == 13, "64 episodes x 52 slots = 13 global batches")
+    try:
+        global_batch_plan(10, 4, 2, g, 5)
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("global_batch_plan accepted fewer slots than rows")
 
 
 class _Toy(torch.nn.Module):
@@ -207,6 +258,17 @@ def test_run_update_moves_toward_advantage_and_checks_ratio():
         new = logp(torch.arange(n))
     _check(float(((new - old) * adv).mean()) > 0, "the update raised the likelihood of positive-advantage actions")
 
+    # With masked slots the step count follows the slots, and a global batch with no real row still steps.
+    m2 = run_update({**batch, "old_logprobs": new, "loss_mask_ratio": torch.full((n,), 0.5)}, cfg, opt,
+                    [p for p in model.parameters()], recompute, torch.Generator().manual_seed(1), slots=16 * 40)
+    _check(m2["optimizer_steps"] == 2 * 40, "steps follow the slots: %s" % m2["optimizer_steps"])
+    before = [p.detach().clone() for p in model.parameters()]
+    m3 = run_update({k: v[:0] for k, v in batch.items()}, cfg, opt, [p for p in model.parameters()], recompute,
+                    torch.Generator().manual_seed(2), slots=16)
+    _check(m3["optimizer_steps"] == 2, "an all-masked batch still steps: %s" % m3["optimizer_steps"])
+    _check(any(not torch.equal(b, p) for b, p in zip(before, model.parameters())),
+           "the zero-gradient step still moves the weights (AdamW momentum and weight decay), as in RLinf")
+
 
 def test_actor_critic_loss_is_the_sum():
     t = [torch.randn(5) for _ in range(6)]
@@ -234,6 +296,8 @@ def test_obs_store_roundtrip_and_flatten():
     f = flatten_episodes([ep, {**ep, "rows": [7, 8]}])
     _check(f["rows"].tolist() == [5, 6, 7, 8] and f["chains"].shape == (4, 2, 2)
            and f["old_logprobs"].tolist() == [-1.0, -2.0, -1.0, -2.0], "flatten")
+    f = flatten_episodes([{**ep, "env_steps": 13}, {**ep, "rows": [7, 8], "env_steps": 52}], reference_length=52)
+    _check(f["loss_mask_ratio"].tolist() == [0.25, 0.25, 1.0, 1.0], "trajectory weights per row")
 
 
 def test_parse_args():
@@ -247,7 +311,8 @@ def test_parse_args():
     b = parse_args(base + ["--num_envs", "16", "--max_episodes", "3200", "--milestones", "800,1600", "--seed", "2"])
     _check(b.milestone_list == [800, 1600] and b.eval_seed == 0, "milestones parsed; eval seed independent of seed")
     for bad in (["--num_envs", "12"], ["--num_envs", "16", "--micro_batch_size", "512"],
-                ["--num_envs", "16", "--milestones", "808"], ["--num_envs", "16", "--milestones", "800"]):
+                ["--num_envs", "16", "--milestones", "808"], ["--num_envs", "16", "--milestones", "800"],
+                ["--num_envs", "16", "--episode_length", "515"]):
         try:
             parse_args(base + bad)
         except SystemExit:

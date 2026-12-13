@@ -98,6 +98,10 @@ def parse_args(argv=None):
                  "update_epoch", "global_batch_size", "micro_batch_size"):
         if getattr(args, name) < 1:
             raise SystemExit("--%s must be at least 1" % name)
+    if args.episode_length % args.chunk_h:
+        raise SystemExit("--episode_length %d must be a multiple of --chunk_h %d: every episode has "
+                         "episode_length / chunk_h decision slots, as RLinf's rollout grid does"
+                         % (args.episode_length, args.chunk_h))
     if args.episodes_per_update % args.num_envs or args.max_episodes % args.num_envs:
         raise SystemExit("--num_envs %d must divide --episodes_per_update %d and --max_episodes %d, so every update "
                          "is whole rounds of complete episodes"
@@ -324,15 +328,17 @@ def _run(args, wb) -> int:
         t_roll = time.time() - t0
 
         adv, ret = compute_advantages(episodes, args.gamma, args.gae_lambda, normalize=True)
-        flat = flatten_episodes(episodes)
+        flat = flatten_episodes(episodes, reference_length=args.episode_length)
         batch = {"old_logprobs": flat["old_logprobs"], "advantages": adv, "returns": ret,
-                 "prev_values": flat["prev_values"]}
+                 "prev_values": flat["prev_values"], "loss_mask_ratio": flat["loss_mask_ratio"]}
+        # RLinf trains on every decision slot of every episode, the masked ones after its end included.
+        slots = len(episodes) * (args.episode_length // args.chunk_h)
         recompute = make_recompute(model, store, flat, chunk_h=args.chunk_h, noise_level=args.noise_level,
                                    device=device)
         t1 = time.time()
         gen.manual_seed(int(args.seed) * 1_000_003 + counters["updates"])  # same stream whether or not resumed
         m = run_update(batch, ucfg, optimizer, params, recompute, gen,
-                       on_first_micro_batch=None if ratio_checked else check_ratio)
+                       on_first_micro_batch=None if ratio_checked else check_ratio, slots=slots)
         ratio_checked = True
         t_upd = time.time() - t1
         counters["updates"] += 1
@@ -340,7 +346,7 @@ def _run(args, wb) -> int:
         n_succ = sum(int(e["success"]) for e in episodes)
         rec = {"type": "train", "updates": counters["updates"], "episodes": counters["episodes"],
                "env_steps": counters["env_steps"], "decisions": counters["decisions"],
-               "batch_episodes": len(episodes), "batch_rows": int(adv.numel()),
+               "batch_episodes": len(episodes), "batch_rows": int(adv.numel()), "batch_slots": slots,
                "batch_success": n_succ / max(1, len(episodes)),
                "batch_mean_decisions": float(np.mean([e["decisions"] for e in episodes])),
                "returns_mean": float(ret.mean()), "prev_values_mean": float(flat["prev_values"].mean()),

@@ -15,7 +15,7 @@ Importable without the simulator; the environment and LeRobot are reached throug
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -145,15 +145,24 @@ def collect_round(model, ve, env_pre, env_post, prompts, *, chunk_h: int, horizo
     return eps
 
 
-def flatten_episodes(episodes: Sequence[dict]) -> Dict[str, torch.Tensor]:
-    """Row-aligned tensors over every decision of every episode, in episode order."""
-    return {
+def flatten_episodes(episodes: Sequence[dict], reference_length: Optional[int] = None) -> Dict[str, torch.Tensor]:
+    """Row-aligned tensors over every decision of every episode, in episode order.
+
+    With `reference_length` (the episode length in env steps) each row also gets `loss_mask_ratio`: its episode's
+    env steps, up to and including the step that ended it, over `reference_length`. This is RLinf's
+    `loss_mask_sum / reference_length` (`add_loss_weights`, `max_episode_steps` as the reference).
+    """
+    out = {
         "rows": torch.tensor([r for e in episodes for r in e["rows"]], dtype=torch.long),
         "chains": torch.stack([c for e in episodes for c in e["chains"]]),
         "denoise_inds": torch.stack([d for e in episodes for d in e["denoise_inds"]]),
         "old_logprobs": torch.tensor([x for e in episodes for x in e["logprobs"]], dtype=torch.float32),
         "prev_values": torch.tensor([x for e in episodes for x in e["values"]], dtype=torch.float32),
     }
+    if reference_length is not None:
+        out["loss_mask_ratio"] = torch.tensor([e["env_steps"] / float(reference_length) for e in episodes
+                                               for _ in e["rows"]], dtype=torch.float32)
+    return out
 
 
 # recompute -------------------------------------------------------------------------------------------------------

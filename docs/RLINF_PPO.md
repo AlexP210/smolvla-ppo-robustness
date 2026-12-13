@@ -16,7 +16,7 @@ SmolVLA (`HuggingFaceVLA/smolvla_libero`, revision 6721902b, the checkpoint QC u
   - the critic's value.
 - **Reward.** 1 on the decision during which the task is solved, 0 otherwise.
 - **Advantages.** GAE per decision (γ 0.99, λ 0.95, no bootstrap after an episode ends), normalised over the batch.
-- **Optimisation.** 4 epochs over shuffled global batches of about 256 decisions, in micro batches of 64. The loss is the clipped PPO surrogate plus a clipped Huber value loss, unweighted. AdamW steps once per global batch after clipping the gradient norm to 2.
+- **Optimisation.** As in RLinf, every episode has 52 decision slots (520 steps / 10), and the slots after it ends stay in the batch, masked. Each epoch shuffles all 64 × 52 slots into 13 global batches of 256 and takes one AdamW step per global batch, so 52 steps per update whatever the success rate. The loss is the clipped PPO surrogate plus a clipped Huber value loss, unweighted, averaged over the slots. Each decision is weighted by 520 over its episode's length in env steps, so every episode counts the same whether it ended early in success or ran to the time limit (RLinf's `masked_mean_ratio`). Masked slots cost no compute; only the real decisions are recomputed, in micro batches of at most 64. The gradient norm is clipped to 2.
 - **Trainable parameters:** the action expert and its action, time and output projections (97.4M), plus the value head (0.3M). The vision and language backbone stays frozen, as in RLinf's `train_expert_only`.
 
 ## Settings
@@ -31,7 +31,8 @@ SmolVLA (`HuggingFaceVLA/smolvla_libero`, revision 6721902b, the checkpoint QC u
 | Initial states | all 50, cycled by worker stride | QC |
 | Budget | 800 training episodes; seed 0 continues to 3200, with a full evaluation and a kept checkpoint at exactly 800 | QC (801) |
 | Episodes per update | 64 | RLinf quickstart (32 envs × 2 rollout epochs) |
-| Global / micro batch | 256 / 64 decisions | RLinf quickstart |
+| Global / micro batch | 256 / 64 decision slots (masked slots after an episode's end included) | RLinf quickstart |
+| Loss weighting | each episode weighted equally (`masked_mean_ratio`, reference length 520) | RLinf (`add_loss_weights`) |
 | Update epochs | 4 | RLinf |
 | Actor lr / value lr | 1e-6 / 1e-4 | RLinf quickstart / RLinf |
 | AdamW | betas (0.9, 0.95), eps 1e-8, weight decay 0.01, constant lr | RLinf |
@@ -56,6 +57,7 @@ The RLinf column follows `examples/embodiment/config/libero_spatial_ppo_openpi_q
 - **10 denoising steps, not 4.** With 10 steps, the deterministic base policy is exactly the one QC selects from. Fewer steps would also make each stochastic step noisier, because its standard deviation scales with √Δt.
 - **Episode length 520, not 480.** This matches QC.
 - **Batch statistics.** Advantages are normalised with an unbiased standard deviation plus 1e-5, over complete episodes only. RLinf masks the steps after an episode's end, which gives the same set of decisions.
+- **Masked slots are not stored.** RLinf keeps them as rows; here they are only counted, in the shuffle and in each global batch's denominator. The gradient is the same; the micro batches hold real decisions only.
 - **One process.** There is no Ray or FSDP. The rollout and the update share one model, so rollout and recompute can differ in bf16 batch composition. The first micro batch's mean ratio is checked before any step and must lie within 0.15 of 1. It was 1.009 on a 64-row micro batch and 0.956 on an 8-row one, because each row's log ratio is a sum over 70 dimensions computed under different bf16 kernels. A real mismatch (noise method, chunk crop, denoising index) moves that sum by tens of nats, so it fails by far more than 0.15.
 
 **Discounting differs from QC.** QC discounts with γ = 0.99 per environment step, which is 0.904 per decision. This recipe uses 0.99 per decision, as RLinf does. Both follow their own source.
@@ -116,5 +118,7 @@ python src/rlinf_eval.py --task_id 2 --base_policy ... --checkpoint_dir runs/rli
 - QC's `qc_eval.py` (stepping a chunk, the paired evaluation), `init_states.py` and `qc_wandb.py`.
 
 ## Not done
+
+**First launch (superseded).** The runs started at 21:19 on 2026-12-12 averaged the loss over real decisions only and batched only those (36 to 44 steps per update). That is not RLinf's weighting, so they were stopped after about 1,300 episodes and restarted with the fix. Their 800-episode evaluations, kept in `runs/rlinf_ppo_v0_tokenmean/`, were task 0 35 → 49 / 100 (p = 0.03) and task 2 59 → 75 / 100 (p = 0.004).
 
 No results yet. QC has one seed on task 2 only; a three-seed comparison needs QC runs on seeds 1 and 2 and on tasks 0 and 5.

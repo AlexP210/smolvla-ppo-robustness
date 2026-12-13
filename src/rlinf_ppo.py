@@ -73,9 +73,24 @@ def safe_normalize(array: torch.Tensor) -> torch.Tensor:
     return (array - mean) / (std + 1e-5)
 
 
+def aggregate_loss(values: torch.Tensor, loss_mask_ratio: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """RLinf `_aggregate_loss` over rows that are all valid: `masked_mean`, or with `loss_mask_ratio` (each row's
+    trajectory length over the reference length) `masked_mean_ratio`, which weights every row by its reciprocal so
+    each trajectory counts the same whatever its length.
+
+    RLinf's mean runs over every slot of the micro batch, the masked ones included; these rows are only the valid
+    ones, so `run_update` rescales the mean from rows to slots.
+    """
+    if loss_mask_ratio is None:
+        return values.mean()
+    return (values / loss_mask_ratio).mean()
+
+
 def ppo_actor_loss(logprobs: torch.Tensor, old_logprobs: torch.Tensor, advantages: torch.Tensor,
-                   clip_ratio_low: float, clip_ratio_high: float) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """RLinf `compute_ppo_actor_loss` for chunk_level log probabilities ([B] each), masked_mean over the batch."""
+                   clip_ratio_low: float, clip_ratio_high: float,
+                   loss_mask_ratio: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """RLinf `compute_ppo_actor_loss` for chunk_level log probabilities ([B] each), aggregated by `aggregate_loss`.
+    The diagnostics are plain means over the rows."""
     for name, t in (("logprobs", logprobs), ("old_logprobs", old_logprobs), ("advantages", advantages)):
         if t.dtype != torch.float32:
             raise TypeError("%s must be float32, got %s" % (name, t.dtype))
@@ -85,7 +100,7 @@ def ppo_actor_loss(logprobs: torch.Tensor, old_logprobs: torch.Tensor, advantage
     policy_loss1 = -advantages * ratio
     policy_loss2 = -advantages * clipped_ratio
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
-    policy_loss = torch.max(policy_loss1, policy_loss2).mean()
+    policy_loss = aggregate_loss(torch.max(policy_loss1, policy_loss2), loss_mask_ratio)
     metrics = {
         "actor/policy_loss": float(policy_loss.detach()),
         "actor/ratio": float(ratio.detach().mean()),
@@ -97,12 +112,13 @@ def ppo_actor_loss(logprobs: torch.Tensor, old_logprobs: torch.Tensor, advantage
 
 
 def ppo_critic_loss(values: torch.Tensor, returns: torch.Tensor, prev_values: torch.Tensor, value_clip: float,
-                    huber_delta: float) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """RLinf `compute_ppo_critic_loss`: clipped value prediction, Huber, elementwise max, mean."""
+                    huber_delta: float,
+                    loss_mask_ratio: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """RLinf `compute_ppo_critic_loss`: clipped value prediction, Huber, elementwise max, `aggregate_loss`."""
     value_pred_clipped = prev_values + (values - prev_values).clamp(-value_clip, value_clip)
     loss_original = huber_loss(returns - values, huber_delta)
     loss_clipped = huber_loss(returns - value_pred_clipped, huber_delta)
-    value_loss = torch.max(loss_original, loss_clipped).mean()
+    value_loss = aggregate_loss(torch.max(loss_original, loss_clipped), loss_mask_ratio)
     metrics = {
         "critic/value_loss": float(value_loss.detach()),
         "critic/value_clip_ratio": float(((values - prev_values).detach().abs() > value_clip).float().mean()),
@@ -112,10 +128,12 @@ def ppo_critic_loss(values: torch.Tensor, returns: torch.Tensor, prev_values: to
 
 def actor_critic_loss(logprobs, old_logprobs, advantages, values, returns, prev_values, *,
                       clip_ratio_low: float, clip_ratio_high: float, value_clip: float,
-                      huber_delta: float) -> Tuple[torch.Tensor, Dict[str, float]]:
+                      huber_delta: float,
+                      loss_mask_ratio: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, Dict[str, float]]:
     """RLinf `compute_ppo_actor_critic_loss`: actor loss plus critic loss, unweighted."""
-    a_loss, a_m = ppo_actor_loss(logprobs, old_logprobs, advantages, clip_ratio_low, clip_ratio_high)
-    c_loss, c_m = ppo_critic_loss(values, returns, prev_values, value_clip, huber_delta)
+    a_loss, a_m = ppo_actor_loss(logprobs, old_logprobs, advantages, clip_ratio_low, clip_ratio_high,
+                                 loss_mask_ratio)
+    c_loss, c_m = ppo_critic_loss(values, returns, prev_values, value_clip, huber_delta, loss_mask_ratio)
     return a_loss + c_loss, {**a_m, **c_m}
 
 
@@ -174,22 +192,32 @@ def compute_advantages(episodes: Sequence[dict], gamma: float, gae_lambda: float
 
 # batching --------------------------------------------------------------------------------------------------------
 
-def global_batch_plan(rows: int, global_batch_size: int, micro_batch_size: int,
-                      generator: torch.Generator) -> List[List[torch.Tensor]]:
-    """One epoch's plan: shuffled rows split into global batches, each split into micro batches.
+def global_batch_plan(rows: int, global_batch_size: int, micro_batch_size: int, generator: torch.Generator,
+                      slots: Optional[int] = None) -> List[Tuple[List[torch.Tensor], int]]:
+    """RLinf's `_order_training_batch` for one pool, over trajectory slots.
 
-    Every row is used once per epoch. As in RLinf's `_order_training_batch` for one pool, the number of global
-    batches is rows // global_batch_size (at least one) and the remainder is spread over them, so a global batch
-    can be slightly larger than `global_batch_size`.
+    RLinf trains on every chunk slot of every trajectory: the slots after a trajectory has ended (and, for GRPO,
+    those of filtered groups) stay in the batch with a zero loss mask. All slots are shuffled together and split
+    into `slots // global_batch_size` global batches (at least one, the remainder spread over them); a masked slot
+    adds nothing to the loss but counts in its mean.
+
+    Here the `rows` real rows are slots 0..rows-1 and the other `slots - rows` (default none) are masked. Each
+    global batch is returned as the real rows it drew, split into micro batches of at most `micro_batch_size`, with
+    the number of slots it drew, which is the loss denominator. A global batch may draw no real rows; RLinf still
+    steps the optimiser on its zero gradient.
     """
-    if rows <= 0:
+    slots = int(rows if slots is None else slots)
+    if slots < rows:
+        raise ValueError("%d slots cannot hold %d rows" % (slots, rows))
+    if slots <= 0:
         return []
-    n_global = max(1, rows // int(global_batch_size))
-    order = torch.randperm(rows, generator=generator)
+    n_global = max(1, slots // int(global_batch_size))
+    order = torch.randperm(slots, generator=generator)
     plan = []
     for part in torch.tensor_split(order, n_global):
-        n_micro = max(1, math.ceil(part.numel() / int(micro_batch_size)))
-        plan.append(list(torch.tensor_split(part, n_micro)))
+        real = part[part < rows]
+        n_micro = math.ceil(real.numel() / int(micro_batch_size))
+        plan.append((list(torch.tensor_split(real, n_micro)) if n_micro else [], int(part.numel())))
     return plan
 
 
@@ -226,18 +254,21 @@ class UpdateConfig:
 
 def run_update(batch: dict, cfg: UpdateConfig, optimizer: torch.optim.Optimizer, params: Sequence[torch.Tensor],
                recompute, generator: torch.Generator,
-               on_first_micro_batch=None) -> Dict[str, float]:
+               on_first_micro_batch=None, slots: Optional[int] = None) -> Dict[str, float]:
     """RLinf's `run_training` over one rollout batch.
 
-    `batch` holds row-aligned CPU tensors `old_logprobs`, `advantages`, `returns`, `prev_values` ([N] each).
+    `batch` holds row-aligned CPU tensors `old_logprobs`, `advantages`, `returns`, `prev_values` ([N] each) and
+    optionally `loss_mask_ratio` ([N], RLinf's per-row trajectory weight, see `aggregate_loss`). `slots` is the
+    number of trajectory slots the rows sit in (default N), see `global_batch_plan`.
     `recompute(rows)` returns the current `(logprobs [n], values [n])` for those row indices, with gradients.
-    Each micro batch's loss is its own mean scaled by its share of the global batch, so the accumulated gradient is
-    the global batch mean; the gradient is clipped to `clip_grad` and the optimiser steps once per global batch,
-    or skips the step when the gradient norm is not finite.
+    Each micro batch's loss is its own mean scaled by its rows' share of the global batch's slots, so the
+    accumulated gradient is RLinf's mean over all the global batch's slots; the gradient is clipped to `clip_grad`
+    and the optimiser steps once per global batch, or skips the step when the gradient norm is not finite.
     `on_first_micro_batch(metrics)` sees the first micro batch's metrics (used to check the ratio is 1 before
     any step).
     """
     n_rows = int(batch["old_logprobs"].shape[0])
+    weights = batch.get("loss_mask_ratio")
     sums: Dict[str, float] = {}
     counts: Dict[str, int] = {}
     grad_norms: List[float] = []
@@ -250,9 +281,12 @@ def run_update(batch: dict, cfg: UpdateConfig, optimizer: torch.optim.Optimizer,
             counts[k] = counts.get(k, 0) + 1
 
     for _epoch in range(int(cfg.update_epoch)):
-        for micro_batches in global_batch_plan(n_rows, cfg.global_batch_size, cfg.micro_batch_size, generator):
-            global_rows = sum(int(m.numel()) for m in micro_batches)
+        for micro_batches, global_slots in global_batch_plan(n_rows, cfg.global_batch_size, cfg.micro_batch_size,
+                                                             generator, slots):
             optimizer.zero_grad(set_to_none=True)
+            if not micro_batches:  # RLinf backpropagates a zero loss here and still steps (momentum, weight decay)
+                for p in params:
+                    p.grad = torch.zeros_like(p)
             for rows in micro_batches:
                 logprobs, values = recompute(rows)
                 dev = logprobs.device
@@ -261,12 +295,13 @@ def run_update(batch: dict, cfg: UpdateConfig, optimizer: torch.optim.Optimizer,
                     batch["advantages"][rows].to(dev).float(), values.float(),
                     batch["returns"][rows].to(dev).float(), batch["prev_values"][rows].to(dev).float(),
                     clip_ratio_low=cfg.clip_ratio_low, clip_ratio_high=cfg.clip_ratio_high,
-                    value_clip=cfg.value_clip, huber_delta=cfg.huber_delta)
+                    value_clip=cfg.value_clip, huber_delta=cfg.huber_delta,
+                    loss_mask_ratio=None if weights is None else weights[rows].to(dev).float())
                 if first:
                     first = False
                     if on_first_micro_batch is not None:
                         on_first_micro_batch(m)
-                (loss * (int(rows.numel()) / global_rows)).backward()
+                (loss * (int(rows.numel()) / global_slots)).backward()
                 m["actor/total_loss"] = float(loss.detach())
                 add(m)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(list(params), cfg.clip_grad))
