@@ -27,7 +27,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from init_states import parse_states  # noqa: E402
-from ogpo_agent import ExpertEMA, OgpoCritic, expert_params, sample_candidates_ogpo  # noqa: E402
+from ogpo_agent import ExpertEMA, OgpoCritic, enable_sdpa, expert_params, sample_candidates_ogpo  # noqa: E402
 from qc_eval import build_frozen_model, run_eval, set_egl_device_from_cuda_visible, summarize  # noqa: E402
 from qc_wandb import WandbLogger, add_wandb_args  # noqa: E402
 
@@ -67,6 +67,12 @@ def _main(args, init_states, wb) -> int:
     from env_processors import make_processors
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    memory_budget = os.environ.get("OGPO_CUDA_BUDGET_MIB")
+    if memory_budget:
+        if device.type != "cuda":
+            raise RuntimeError("CUDA is unavailable for this scheduled run")
+        total_mib = torch.cuda.get_device_properties(0).total_memory / 2**20
+        torch.cuda.set_per_process_memory_fraction(min(1, int(memory_budget) / total_mib), 0)
     model = build_frozen_model(args.base_policy, device, args.denoise_steps)
     ck = torch.load(args.actor, map_location="cpu", weights_only=False)
     ema_state = {"live": ck["expert"]["ema"], "ema": ck["expert"]["ema"]}   # evaluation uses the EMA weights
@@ -82,13 +88,17 @@ def _main(args, init_states, wb) -> int:
 
     # arm 1: original weights, run before the expert is cast to float32 so it is numerically the QC base arm
     base = run_eval(model, None, ve, env_pre, env_post, prompts, mode="base", **common)
+    print(f"  [eval] base arm complete ({len(base)} episodes)", flush=True)
 
     # arms 2 and 3 use the OGPO expert (float32 master weights, as in training)
+    if os.environ.get("OGPO_SDPA") == "1":
+        enable_sdpa(model)
     params = expert_params(model)
     ema = ExpertEMA(params, 0.0)
     ema.load_state_dict(ema_state)
     ema.load_into_live()
     finetuned = run_eval(model, None, ve, env_pre, env_post, prompts, mode="base", **common)
+    print(f"  [eval] fine-tuned EMA arm complete ({len(finetuned)} episodes)", flush=True)
     for r in finetuned:
         r["mode"] = "finetuned"
 

@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+from pathlib import Path
 import random
 import sys
 import time
@@ -27,7 +29,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from init_states import parse_states, restrict_train_states  # noqa: E402
-from ogpo_agent import (ExpertEMA, OgpoCritic, actor_update, cosine_restart_lr, expert_params,  # noqa: E402
+from ogpo_agent import (ExpertEMA, OgpoCritic, actor_update, cosine_restart_lr, enable_sdpa, expert_params,  # noqa: E402
                         sample_candidates_ogpo)
 from ogpo_buffer import OgpoBuffer, flatten_raw  # noqa: E402
 from qc_buffer import fold_chunk  # noqa: E402
@@ -49,6 +51,10 @@ def parse_args(argv=None):
     p.add_argument("--output_dir", required=True)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--max_episodes", type=int, default=0)
+    p.add_argument("--post_warm_episodes", type=int, default=0,
+                   help="stop after this many episodes both started and ended with steering")
+    p.add_argument("--abort_on_collapse", action="store_true",
+                   help="stop if the last 30 fully steered episodes fall to 10%% success and half the warm-up rate")
     p.add_argument("--max_env_steps", type=int, default=0)
     p.add_argument("--max_hours", type=float, default=0.0)
     p.add_argument("--gpu_note", default="")
@@ -81,13 +87,20 @@ def parse_args(argv=None):
     p.add_argument("--buffer_capacity", type=int, default=45000)
     # compute scaling forced by the VLA (fixed on task 2, then shared by all runs)
     p.add_argument("--group", type=int, default=32, help="chains per state, G (OGPO 32)")
+    p.add_argument("--batch_actor_timesteps", action="store_true", help="batch scoring of sampled chain transitions")
+    p.add_argument("--actor_microbatch", type=int, default=0, help="maximum candidates per backward pass")
     p.add_argument("--actor_batch", type=int, default=8, help="states per actor update, B (OGPO 256)")
     p.add_argument("--bc_batch", type=int, default=0, help="success rows per actor update; 0 means actor_batch")
     p.add_argument("--critic_updates", type=int, default=4, help="critic updates per decision batch (QC UTD 4)")
+    p.add_argument("--actor_every", type=int, default=1, help="decision batches between actor updates")
     p.add_argument("--actor_updates", type=int, default=1, help="actor updates per decision batch")
     p.add_argument("--train_states", default=None)
     add_wandb_args(p)
     args = p.parse_args(argv)
+    if args.actor_every < 1:
+        p.error("--actor_every must be positive")
+    if args.actor_microbatch < 0:
+        p.error("--actor_microbatch must be nonnegative")
     args.train_states_list = parse_states(args.train_states)
     if args.bc_batch <= 0:
         args.bc_batch = args.actor_batch
@@ -95,10 +108,62 @@ def parse_args(argv=None):
 
 
 def _atomic_json(path, obj):
-    tmp = path + ".tmp"
+    tmp = str(path) + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(obj, fh)
     os.replace(tmp, path)
+
+
+STEERING_METRICS = ("q_spread", "ens_std", "q_best", "q_gain", "q_mean")
+CRITIC_METRICS = ("td_loss", "q_mean", "ens_std_sa", "grad_norm", "critic_lr")
+
+
+def finite_metrics(info):
+    for name, value in info.items():
+        if not math.isfinite(value):
+            raise FloatingPointError(f"non-finite OGPO metric {name}: {value}")
+
+
+def collapsed(recent, warm_successes, warm_episodes):
+    return (len(recent) == 30 and warm_episodes >= 20
+            and sum(recent) / len(recent) <= min(0.10, 0.5 * warm_successes / warm_episodes))
+
+
+def save_checkpoint(directory, critic, buffer, ema, optimizer, counters, generator=None):
+    """Publish a complete generation only after all of its files have been written."""
+    root = Path(directory)
+    current = root / "checkpoint"
+    generations = root / "checkpoints"
+    generation = generations / str(time.time_ns())
+    generation.mkdir(parents=True)
+    critic.save(str(generation / "critic.pt"))
+    buffer.save(str(generation / "buffer.pt"))
+    actor = {"expert": ema.state_dict(), "opt": optimizer.state_dict(), "actor_steps": counters["actor_steps"]}
+    if generator is not None:
+        actor["generator"] = generator.get_state()
+        actor["torch_rng"] = torch.get_rng_state()
+        if torch.cuda.is_available():
+            actor["cuda_rng"] = torch.cuda.get_rng_state()
+    torch.save(actor, generation / "actor.pt")
+    _atomic_json(generation / "train_state.json", counters)
+    previous = None
+    for name in ("critic.pt", "buffer.pt", "actor.pt", "train_state.json"):
+        link = root / name
+        if link.exists() and not link.is_symlink():
+            if previous is None:
+                previous = generations / f"legacy_{time.time_ns()}"
+                previous.mkdir()
+            os.link(link, previous / name)
+    pending = generation / ".checkpoint.link"
+    pending.symlink_to(generation.relative_to(root), target_is_directory=True)
+    pending.replace(current)
+    for name in ("critic.pt", "buffer.pt", "actor.pt", "train_state.json"):
+        link = root / name
+        if link.is_symlink():
+            continue
+        tmp = generation / f".{name}.link"
+        tmp.symlink_to(Path("checkpoint") / name)
+        tmp.replace(link)
 
 
 def main(argv=None) -> int:
@@ -121,20 +186,26 @@ def _run(args, wb) -> int:
     from env_libero import adapt_observation, build_env, get_task_prompts, set_initial_states
     from env_processors import make_processors
     from seeding import train_reset_seeds
-
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(args.seed)
-    rng = np.random.default_rng(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    memory_budget = os.environ.get("OGPO_CUDA_BUDGET_MIB")
+    if memory_budget:
+        if device.type != "cuda":
+            raise RuntimeError("CUDA is unavailable for this scheduled run")
+        total_mib = torch.cuda.get_device_properties(0).total_memory / 2**20
+        torch.cuda.set_per_process_memory_fraction(min(1, int(memory_budget) / total_mib), 0)
     use_cuda = device.type == "cuda"
     print("  [run] device %s, gpu_note %r, EGL device %s" % (device, args.gpu_note,
           os.environ.get("MUJOCO_EGL_DEVICE_ID")), flush=True)
 
     model = build_frozen_model(args.base_policy, device, args.denoise_steps)
+    if os.environ.get("OGPO_SDPA") == "1":
+        enable_sdpa(model)
     params = expert_params(model)
     n_train = sum(p.numel() for p in params)
     print("  [model] trainable: action expert only, %d parameters (%.1f M); VLM, projections frozen"
@@ -160,10 +231,12 @@ def _run(args, wb) -> int:
     set_train_states()
 
     metrics_path = os.path.join(args.output_dir, "metrics.jsonl")
-    critic_path = os.path.join(args.output_dir, "critic.pt")
-    buffer_path = os.path.join(args.output_dir, "buffer.pt")
-    actor_path = os.path.join(args.output_dir, "actor.pt")
-    state_path = os.path.join(args.output_dir, "train_state.json")
+    checkpoint = Path(args.output_dir) / "checkpoint"
+    if not checkpoint.is_dir():
+        checkpoint = Path(args.output_dir)
+    critic_path, buffer_path, actor_path, state_path = (
+        checkpoint / name for name in ("critic.pt", "buffer.pt", "actor.pt", "train_state.json")
+    )
 
     def log(rec):
         rec["t"] = time.time()
@@ -173,36 +246,33 @@ def _run(args, wb) -> int:
 
     critic = buf = None
     counters = {"episodes": 0, "successes": 0, "env_steps": 0, "decisions": 0, "elapsed": 0.0, "next_ep_id": 0,
-                "actor_steps": 0}
+                "actor_steps": 0, "warm_episodes": 0, "warm_successes": 0, "post_warm_episodes": 0,
+                "recent_steered": []}
     resumed = bool(args.resume and os.path.exists(state_path))
     if resumed:
         counters.update(json.load(open(state_path)))
         counters.pop("split", None)
+        raw, _ = ve.reset(seed=train_reset_seeds(args.seed, counters["next_ep_id"] + 1, n_envs))
         print("  [resume] %s" % counters, flush=True)
 
     def save_all():
-        if critic is None:
-            return
-        critic.save(critic_path)
-        buf.save(buffer_path)
-        tmp = actor_path + ".tmp"
-        torch.save({"expert": ema.state_dict(), "opt": actor_opt.state_dict(),
-                    "actor_steps": counters["actor_steps"]}, tmp)
-        os.replace(tmp, actor_path)
-        _atomic_json(state_path, counters)
+        if critic is not None:
+            save_checkpoint(args.output_dir, critic, buf, ema, actor_opt, counters, gen)
 
     pend = None
     pend_valid = np.zeros(n_envs, dtype=bool)
     ep_id = np.arange(n_envs) + counters["next_ep_id"]
     counters["next_ep_id"] = int(ep_id.max()) + 1
     ep_rows = [[] for _ in range(n_envs)]
-    win = {k: [] for k in ("td_loss", "q_mean", "ens_std_sa", "grad_norm", "critic_lr", "q_spread", "ens_std",
-                           "q_gain", "pg_loss", "bc_loss", "ratio_mean", "clip_frac", "adv_abs", "adv_zero_frac",
+    episode_steered = [None] * n_envs
+    win = {k: [] for k in (*CRITIC_METRICS, *STEERING_METRICS,
+                           "pg_loss", "bc_loss", "ratio_mean", "clip_frac", "adv_abs", "adv_zero_frac",
                            "actor_grad_norm", "actor_lr", "q_group_std", "ens_std_group", "t_actor_s", "t_critic_s",
-                           "t_sample_s", "gpu_peak_gb")}
+                           "t_sample_s", "gpu_peak_gb", "gpu_reserved_gb")}
     win_succ = []
     t_start = t_win = t_ckpt = time.time()
     steps_win = 0
+    saturated_windows = 0
     elapsed0 = counters["elapsed"]
     prompt_list = list(prompts)
 
@@ -220,14 +290,6 @@ def _run(args, wb) -> int:
                           {k: v[s] for k, v in row["raw"].items()}, row["full"][sel])
         for j, i in enumerate(s.tolist()):
             ep_rows[i].append(int(written[j]))
-
-    def reset_envs():
-        nonlocal raw, pend
-        set_train_states()
-        raw, _ = ve.reset(seed=train_reset_seeds(args.seed, counters["episodes"] + 1, n_envs))
-        pend, pend_valid[:] = None, False
-        for i in range(n_envs):
-            ep_rows[i] = []
 
     def prefix_of(raw_batch, n):
         env_obs = adapt_observation(raw_batch, env_pre, [prompt_list[0]] * n)
@@ -251,7 +313,8 @@ def _run(args, wb) -> int:
         info = actor_update(model, ema, actor_opt, critic, {k: v.to(device) for k, v in rows.items()}, prefix,
                             steps=args.denoise_steps, sigma0=args.sigma0, h=h, act_dim=act_dim, group=args.group,
                             clip_eps=args.clip_eps, lr=lr, grad_clip=args.grad_clip, bc=bc, bc_coeff=args.bc_coeff,
-                            generator=gen, use_cuda=use_cuda)
+                            generator=gen, use_cuda=use_cuda, microbatch=args.actor_microbatch,
+                            batch_timesteps=args.batch_actor_timesteps)
         counters["actor_steps"] += 1
         return info
 
@@ -264,6 +327,8 @@ def _run(args, wb) -> int:
             stop_reason = "max_env_steps"; break  # noqa: E702
         if args.max_episodes and counters["episodes"] >= args.max_episodes:
             stop_reason = "max_episodes"; break  # noqa: E702
+        if args.post_warm_episodes and counters["post_warm_episodes"] >= args.post_warm_episodes:
+            stop_reason = "post_warm_episodes"; break  # noqa: E702
 
         raw_leaves = {k: np.array(v, copy=True) for k, v in flatten_raw(raw).items()}
         obs = adapt_observation(raw, env_pre, prompts)
@@ -281,13 +346,22 @@ def _run(args, wb) -> int:
                                 device=device)
             buf = OgpoBuffer(args.output_dir, args.buffer_capacity, cur["features"].shape[1], cur["state"].shape[1],
                              n_cand, h, chunk, max_dim, raw, device=device, resume=resumed)
-            if resumed and os.path.exists(critic_path) and os.path.exists(buffer_path):
+            if resumed:
                 critic.load_state_dict(torch.load(critic_path, map_location="cpu", weights_only=False))
                 buf.load(buffer_path)
-                if os.path.exists(actor_path):
-                    ck = torch.load(actor_path, map_location="cpu", weights_only=False)
-                    ema.load_state_dict(ck["expert"])
-                    actor_opt.load_state_dict(ck["opt"])
+                ck = torch.load(actor_path, map_location="cpu", weights_only=False)
+                if ck["actor_steps"] != counters["actor_steps"]:
+                    raise RuntimeError("actor checkpoint and training counters are out of sync")
+                ema.load_state_dict(ck["expert"])
+                actor_opt.load_state_dict(ck["opt"])
+                if "generator" in ck:
+                    gen.set_state(ck["generator"])
+                    torch.set_rng_state(ck["torch_rng"])
+                if use_cuda and "cuda_rng" in ck:
+                    torch.cuda.set_rng_state(ck["cuda_rng"])
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
+                    res = sample_candidates_ogpo(model, ema, obs, n_cand, h, sigma0=args.sigma0, generator=gen)
+                cur = to_cpu(res)
                 print("  [resume] critic, actor and %d buffer rows restored" % len(buf), flush=True)
 
         if pend is not None and pend_valid.any():
@@ -301,8 +375,12 @@ def _run(args, wb) -> int:
             idx = idx.cpu()
         else:
             idx = torch.zeros(n_envs, dtype=torch.long)  # candidates are i.i.d., so index 0 is a single policy sample
+        finite_metrics(info)
         for k, v in info.items():
             win[k].append(v)
+        for i, started_steered in enumerate(episode_steered):
+            if started_steered is None:
+                episode_steered[i] = steering
 
         out = step_chunk(ve, model, res, idx.to(res["candidates"].device), env_post, h)
         rsum, terminal, ended, _end_step = fold_chunk(out["success"], out["term"], out["trunc"], args.gamma)
@@ -333,17 +411,33 @@ def _run(args, wb) -> int:
         pend_valid[:] = ~ended
 
         for i in np.flatnonzero(ended):
+            if args.max_episodes and counters["episodes"] >= args.max_episodes:
+                break
+            if args.post_warm_episodes and counters["post_warm_episodes"] >= args.post_warm_episodes:
+                break
             counters["episodes"] += 1
             counters["successes"] += int(terminal[i])
+            fully_steered = bool(episode_steered[i] and steering)
+            if counters["env_steps"] <= args.start_training_steps:
+                counters["warm_episodes"] += 1
+                counters["warm_successes"] += int(terminal[i])
+            if fully_steered:
+                counters["post_warm_episodes"] += 1
+                counters["recent_steered"] = (counters["recent_steered"] + [int(terminal[i])])[-30:]
             win_succ.append(int(terminal[i]))
             if terminal[i]:
                 buf.mark_success(torch.as_tensor(ep_rows[i], dtype=torch.long), int(ep_id[i]))
             log({"type": "episode", "episode": counters["episodes"], "success": bool(terminal[i]),
-                 "decisions": len(ep_rows[i]), "env_steps": counters["env_steps"], "steered": bool(steering)})
+                 "decisions": len(ep_rows[i]), "env_steps": counters["env_steps"], "steered": bool(steering),
+                 "fully_steered": fully_steered})
             ep_id[i] = counters["next_ep_id"]
             counters["next_ep_id"] += 1
             ep_rows[i] = []
+            episode_steered[i] = None
         raw = out["raw"]
+        if args.abort_on_collapse and collapsed(counters["recent_steered"], counters["warm_successes"],
+                                                counters["warm_episodes"]):
+            raise FloatingPointError("OGPO success collapsed in the last 30 fully steered episodes")
 
         # updates
         def _sync():
@@ -354,22 +448,27 @@ def _run(args, wb) -> int:
             _sync(); t_c0 = time.time()
             for _ in range(args.critic_updates):
                 m = critic.update(buf.sample(args.critic_batch, generator=gen))
-                for k in ("td_loss", "q_mean", "ens_std_sa", "grad_norm", "critic_lr"):
+                finite_metrics(m)
+                for k in CRITIC_METRICS:
                     win[k].append(m[k])
                 _, sb = buf.sample_success(args.critic_batch, generator=gen)
                 if sb is not None:
-                    critic.update(sb)
+                    finite_metrics(critic.update(sb))
             _sync(); t_a0 = time.time()
             win["t_critic_s"].append(t_a0 - t_c0)
-            for _ in range(args.actor_updates):
+            actor_updates = args.actor_updates if counters["decisions"] % args.actor_every == 0 else 0
+            for _ in range(actor_updates):
                 m = do_actor_update()
+                finite_metrics(m)
                 for k, v in m.items():
                     if k in win:
                         win[k].append(v)
             _sync()
-            win["t_actor_s"].append(time.time() - t_a0)
+            if actor_updates:
+                win["t_actor_s"].append(time.time() - t_a0)
             if use_cuda:
                 win["gpu_peak_gb"].append(torch.cuda.max_memory_allocated() / 2 ** 30)
+                win["gpu_reserved_gb"].append(torch.cuda.max_memory_reserved() / 2 ** 30)
 
         if counters["decisions"] % args.log_every == 0:
             now = time.time()
@@ -381,6 +480,11 @@ def _run(args, wb) -> int:
                    "recent_success": float(np.mean(win_succ[-100:])) if win_succ else None}
             rec.update({k: float(np.mean(v)) for k, v in win.items() if v})
             log(rec)
+            if args.abort_on_collapse and "ratio_mean" in rec and args.start_training_steps >= 20_000:
+                unstable = not 0.5 <= rec["ratio_mean"] <= 2.0 or rec["clip_frac"] >= 0.99
+                saturated_windows = saturated_windows + 1 if unstable else 0
+                if saturated_windows >= 3:
+                    raise FloatingPointError("OGPO PPO ratio or clipping saturated across three log windows")
             print("  [train] dec %d ep %d succ %s steps/s %.1f td %.4g pg %.4g bc %.4g adv0 %.2f"
                   % (counters["decisions"], counters["episodes"], rec["recent_success"], rec["env_steps_per_s"],
                      rec.get("td_loss", float("nan")), rec.get("pg_loss", float("nan")),

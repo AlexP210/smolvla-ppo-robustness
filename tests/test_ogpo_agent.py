@@ -7,13 +7,14 @@ import math
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
-from ogpo_agent import (ExpertEMA, OgpoCritic, cosine_restart_lr, slice_kv_cache)  # noqa: E402
+from ogpo_agent import (ExpertEMA, OgpoCritic, actor_update, cosine_restart_lr, sdpa_attention, slice_kv_cache)  # noqa: E402
 from ogpo_buffer import OgpoBuffer, flatten_raw, unflatten_raw  # noqa: E402
 
 FD, SD, H, A, N = 12, 8, 3, 7, 4
@@ -114,6 +115,53 @@ def test_buffer_roundtrip_and_success_flags():
         ids, batch = buf.sample_success(3)
         _check(ids.tolist() == [int(rows[0])] * 3 and batch["feat"].shape[0] == 3, "success sampling")
         del buf  # release the memory-mapped files before the directory is removed (network filesystem)
+
+
+def test_actor_microbatch_preserves_group_update():
+    batch = _batch(b=2)
+    critic = OgpoCritic(FD, SD, H, act_dim=A, k=2, hidden=12, layers=1)
+    with torch.no_grad():
+        for parameter in critic.target.parameters():
+            parameter[1].copy_(parameter[0])
+    prefix = {"pad": torch.ones(2, 1, dtype=torch.bool), "pkv": None}
+
+    def one_update(width, batch_timesteps=False):
+        param = torch.nn.Parameter(torch.tensor(0.2))
+        ema = ExpertEMA([param], 0.005)
+        ema.ema[0].fill_(0.19)
+        model = SimpleNamespace(lerobot_cfg=SimpleNamespace(chunk_size=H, max_action_dim=A),
+                                make_velocity_fn=lambda pad, kv: lambda x, t: param * x)
+        opt = torch.optim.SGD([param], lr=0.01)
+        stats = actor_update(model, ema, opt, critic, batch, prefix, steps=3, sigma0=0.05,
+                             h=H, act_dim=A, group=5, clip_eps=0.01, lr=0.01, grad_clip=1000,
+                             generator=torch.Generator().manual_seed(42), use_cuda=False, microbatch=width,
+                             batch_timesteps=batch_timesteps)
+        return param.detach(), stats
+
+    full, expected = one_update(0)
+    assert expected["adv_abs"] > 0
+    for batch_timesteps in (False, True):
+        split, actual = one_update(2, batch_timesteps)
+        torch.testing.assert_close(full, split)
+        for key in ("pg_loss", "ratio_mean", "clip_frac", "actor_grad_norm"):
+            assert math.isclose(expected[key], actual[key], rel_tol=1e-5, abs_tol=1e-7)
+
+
+def test_sdpa_matches_eager_grouped_masked_attention():
+    rng = torch.Generator().manual_seed(12)
+    q = torch.randn(2, 3, 4, 8, generator=rng, requires_grad=True)
+    k = torch.randn(2, 5, 2, 8, generator=rng)
+    v = torch.randn(2, 5, 2, 8, generator=rng)
+    mask = torch.rand(2, 3, 5, generator=rng) > 0.35
+    mask[0, 0] = False
+    k_wide, v_wide = (x.transpose(1, 2).repeat_interleave(2, dim=1) for x in (k, v))
+    logits = q.transpose(1, 2) @ k_wide.transpose(-1, -2) / math.sqrt(8)
+    probs = logits.masked_fill(~mask[:, None], torch.finfo(logits.dtype).min).softmax(dim=-1)
+    eager = (probs @ v_wide).transpose(1, 2).reshape(2, 3, 32)
+    actual = sdpa_attention(mask, 2, 8, q, k, v)
+    torch.testing.assert_close(actual, eager)
+    torch.testing.assert_close(torch.autograd.grad(actual.square().sum(), q)[0],
+                               torch.autograd.grad(eager.square().sum(), q)[0])
 
 
 if __name__ == "__main__":

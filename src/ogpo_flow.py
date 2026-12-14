@@ -103,6 +103,22 @@ def chain_logprob(velocity_fn: Callable, chains: torch.Tensor, steps: int, sigma
     return lp / (steps * h * act_dim)
 
 
+def batched_chain_logprob(velocity_fn: Callable, chains: torch.Tensor, steps: int, sigma0: float,
+                          h: int, act_dim: int) -> torch.Tensor:
+    """Score already sampled transitions in one forward pass with time as a batch dimension."""
+    batch, _, chunk, dim = chains.shape
+    ts = get_timesteps(steps, chains.device)[:steps].repeat_interleave(batch)
+    states = chains[:, :-1].transpose(0, 1).reshape(steps * batch, chunk, dim)
+    velocity = _velocity(velocity_fn, states, ts).reshape(steps, batch, chunk, dim)
+    states = states.reshape(steps, batch, chunk, dim)
+    tau = (torch.arange(steps, device=chains.device, dtype=chains.dtype) / steps)[:, None, None, None]
+    mean = states + (-velocity + 0.5 * sigma0 * sigma0 * (-tau * velocity - states)) / steps
+    sigma = sigma0 * (1 - tau).sqrt()
+    residual = (chains[:, 1:, :h, :act_dim].transpose(0, 1) - mean[:, :, :h, :act_dim]) / sigma
+    logp = -0.5 * residual.square() - sigma.log() - 0.5 * math.log(2 * math.pi)
+    return logp.mean(dim=(0, 2, 3))
+
+
 def safe_max(adv_km: torch.Tensor, dim: int = 0) -> torch.Tensor:
     """Conservative aggregation across the critic ensemble (OGPO+CA, `_safe_max`).
 

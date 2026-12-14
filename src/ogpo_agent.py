@@ -30,17 +30,39 @@ import torch
 import torch.nn as nn
 
 try:
-    from .ogpo_flow import ca_advantages, chain_logprob, ppo_clip_loss, sde_chain
+    from .ogpo_flow import batched_chain_logprob, ca_advantages, chain_logprob, ppo_clip_loss, sde_chain
     from .qc_critic import QCritic
     from .qc_sampler import make_noise, pool_prefix_features, repeat_batch, repeat_kv_cache
 except ImportError:
-    from ogpo_flow import ca_advantages, chain_logprob, ppo_clip_loss, sde_chain
+    from ogpo_flow import batched_chain_logprob, ca_advantages, chain_logprob, ppo_clip_loss, sde_chain
     from qc_critic import QCritic
     from qc_sampler import make_noise, pool_prefix_features, repeat_batch, repeat_kv_cache
 
 
 # ---------------------------------------------------------------------------------------------------------------
 # the trained surface and its EMA
+
+def sdpa_attention(attention_mask, batch_size, head_dim, query, key, value):
+    """Match SmolVLA's attention mask and output layout with PyTorch SDPA."""
+    groups = query.shape[2] // key.shape[2]
+    q = query.transpose(1, 2)
+    k = key.transpose(1, 2).repeat_interleave(groups, dim=1).to(q.dtype)
+    v = value.transpose(1, 2).repeat_interleave(groups, dim=1).to(q.dtype)
+    mask = attention_mask[:, None, :, :]
+    if q.is_cuda and mask.stride(-2) % 8:
+        # Keep row alignment for the memory-efficient CUDA kernel.
+        aligned = nn.functional.pad(mask, (0, (-mask.shape[-1]) % 8))
+        mask = aligned[..., :mask.shape[-1]]
+    result = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    # Eager attention assigns uniform weight to a fully masked query.
+    result = torch.where(mask.any(dim=-1, keepdim=True), result, v.mean(dim=-2, keepdim=True))
+    return result.transpose(1, 2).reshape(batch_size, -1, query.shape[2] * head_dim).to(value.dtype)
+
+
+def enable_sdpa(model):
+    """Use fused attention for this policy instance."""
+    model.flow_model.vlm_with_expert.get_attention_interface = lambda: sdpa_attention
+
 
 def expert_params(model) -> List[torch.nn.Parameter]:
     """The action expert's parameters, made trainable. Everything else in the policy stays frozen."""
@@ -167,10 +189,10 @@ class OgpoCritic(QCritic):
 # ---------------------------------------------------------------------------------------------------------------
 # sampling
 
-def slice_kv_cache(cache, b: int):
-    """Row b of every tensor in a prefix cache, keeping the batch dimension: [B, ...] -> [1, ...]."""
+def slice_kv_cache(cache, b):
+    """Slice the batch dimension of every tensor in a prefix cache."""
     if torch.is_tensor(cache):
-        return cache[b:b + 1]
+        return cache[b] if isinstance(b, slice) else cache[b:b + 1]
     if isinstance(cache, dict):
         return {k: slice_kv_cache(v, b) for k, v in cache.items()}
     if isinstance(cache, (list, tuple)):
@@ -223,7 +245,7 @@ def bc_flow_loss(model, pad, pkv, full_chunk: torch.Tensor, h: int, act_dim: int
 def actor_update(model, ema: ExpertEMA, opt: torch.optim.Optimizer, critic: OgpoCritic, rows: Dict[str, torch.Tensor],
                  prefix: Dict[str, object], *, steps: int, sigma0: float, h: int, act_dim: int, group: int,
                  clip_eps: float, lr: float, grad_clip: float, bc: Optional[dict] = None, bc_coeff: float = 1.0,
-                 generator: Optional[torch.Generator] = None, use_cuda: bool = True) -> Dict[str, float]:
+                 generator: Optional[torch.Generator] = None, use_cuda: bool = True, microbatch: int = 0, batch_timesteps: bool = False) -> Dict[str, float]:
     """One OGPO+CA actor step on B states.
 
     `rows` holds the critic-side fields of the sampled buffer rows (feat, state); `prefix` the frozen-VLM prefix of
@@ -257,22 +279,39 @@ def actor_update(model, ema: ExpertEMA, opt: torch.optim.Optimizer, critic: Ogpo
     opt.zero_grad(set_to_none=True)
     stats = {"ratio_mean": 0.0, "clip_frac": 0.0}
     pg_total = 0.0
+    width = microbatch or group
     for b in range(bsz):
-        vfn = model.make_velocity_fn(repeat_batch(pad[b:b + 1], group), repeat_kv_cache(slice_kv_cache(pkv, b), group))
-        with torch.autocast(**amp):
-            lp_new = chain_logprob(vfn, chains[b], steps, sigma0, h, act_dim)
-        loss_b, st = ppo_clip_loss(lp_new, lp_old[b], adv[b], clip_eps)
-        (loss_b / bsz).backward()
-        pg_total += float(loss_b.detach()) / bsz
-        stats["ratio_mean"] += st["ratio_mean"] / bsz
-        stats["clip_frac"] += st["clip_frac"] / bsz
+        for start in range(0, group, width):
+            stop = min(start + width, group)
+            size = stop - start
+            copies = size * steps if batch_timesteps else size
+            mask = repeat_batch(pad[b:b + 1], copies)
+            cache = repeat_kv_cache(slice_kv_cache(pkv, b), copies)
+            vfn = model.make_velocity_fn(mask, cache)
+            sl = slice(start, stop)
+            with torch.autocast(**amp):
+                score_chain = batched_chain_logprob if batch_timesteps else chain_logprob
+                lp_new = score_chain(vfn, chains[b, sl], steps, sigma0, h, act_dim)
+            loss, st = ppo_clip_loss(lp_new, lp_old[b, sl], adv[b, sl], clip_eps)
+            weight = size / (bsz * group)
+            (loss * weight).backward()
+            pg_total += float(loss.detach()) * weight
+            for key in stats:
+                stats[key] += st[key] * weight
 
     bc_val = 0.0
     if bc is not None and bc_coeff > 0:
-        with torch.autocast(**amp):
-            bl = bc_flow_loss(model, bc["pad"], bc["pkv"], bc["chunk"], h, act_dim)
-        (bc_coeff * bl).backward()
-        bc_val = float(bl.detach())
+        count = len(bc["chunk"])
+        width = microbatch or count
+        for start in range(0, count, width):
+            end = min(start + width, count)
+            sl = slice(start, end)
+            with torch.autocast(**amp):
+                bl = bc_flow_loss(model, bc["pad"][sl], slice_kv_cache(bc["pkv"], sl),
+                                  bc["chunk"][sl], h, act_dim)
+            weight = (end - start) / count
+            (bc_coeff * weight * bl).backward()
+            bc_val += float(bl.detach()) * weight
 
     gnorm = float(nn.utils.clip_grad_norm_(ema.params, grad_clip))
     for g in opt.param_groups:
