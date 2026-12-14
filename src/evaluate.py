@@ -96,7 +96,10 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
         for batch in range(episodes_per_task):
             if env_seed is None:
                 set_initial_states(ve, "eval", n_envs, per_task=1, eval_batch=batch, n_init_states=N_INIT_STATES)
-                reset_seeds = [eval_seed_base + batch * n_envs + i for i in range(n_envs)]
+                # Keyed on the task and the episode, not on the worker's position: the previous rule,
+                # eval_seed_base + batch * n_envs + i, gave the same episode a different seed whenever the number
+                # of workers changed, and the seed decides where LIBERO places the fixtures of tasks with any.
+                reset_seeds = [env_reset_seed(eval_seed_base, int(tasks[i][1]), batch) for i in range(n_envs)]
             else:
                 # One initial state per episode id. The previous rule gave every worker in a batch the same
                 # id, and the reset seed grew with the batch width, so removing a worker changed the others.

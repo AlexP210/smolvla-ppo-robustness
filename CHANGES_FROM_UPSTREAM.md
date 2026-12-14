@@ -141,3 +141,22 @@ result is reported there or anywhere else in this repository.
 full rank one, the declared control path against the same model without the declaration, the head opener against
 a naming change, the reference anchor against a policy trained in place and against an adapter only one, and the
 narrowed parity scope itself so that widening it again fails here.
+
+## 2026-12-11, fixture placement no longer depends on a worker's reset history
+
+LIBERO appends one joint sampler to `object_property_initializers` on every hard reset and never removes the old
+ones; each draws from `np.random` before the placement samplers run. With the same reset seed, each earlier reset
+therefore moved the randomly placed fixtures (libero_10 task 3's cabinet and wine rack, task 8's stove, task 9's
+microwave) by up to about 1.4 cm, and the stored initial states, which set joint positions only, did not undo it. A
+trainer's workers and a fresh evaluation's workers scored the same episode in different scenes. `make_wrapped_env`
+in `src/env_libero.py` now calls `pin_fixture_sampling`, which cuts the list back to its built length before every
+reset, so placement depends on the reset seed alone. LIBERO itself is not modified.
+
+`src/evaluate.py`: without `env_seed`, the reset seed of an episode is now `env_reset_seed(seed + 7000, task,
+episode)` instead of `seed + 7000 + batch * n_envs + i`, which gave the same episode a different seed, and so a
+different fixture placement, whenever the number of workers changed. The seed also has a small effect on tasks
+without randomised fixtures (re-scoring the base policy under the new seeds kept 68 of 70 outcomes on those
+tasks), so evaluations run before this change are not exactly paired with ones run after it, and on tasks 3, 8 and
+9 not paired at all.
+
+`tests/test_fixture_determinism.py` checks it on task 9 (needs LIBERO).
