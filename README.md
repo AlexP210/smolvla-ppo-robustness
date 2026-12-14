@@ -1,19 +1,32 @@
 # Robustness of Vision-Language-Action Models through Reinforcement Learning Post-Training
 
-## This branch: QC best-of-N steering of a frozen SmolVLA (LIBERO-10 task 2)
+## OGPO+CA on LIBERO
 
-SmolVLA (`HuggingFaceVLA/smolvla_libero`) stays frozen. At every decision it samples 16 action chunks, a critic ensemble trained off-policy on a replay buffer picks the best one, and the first 10 actions run. Reward is the sparse success flag; no policy weights change, so this is a steered policy, not a better VLA. The task is `libero_10` task 2, "turn on the stove and put the moka pot on it". Settings: UTD 4, 16 candidates, chunk length 10, 3 simulator envs, 801 training episodes (about 220,000 environment steps, 2.4 h), seed 0. Details and settings: [docs/QC_BEST_OF_N.md](./docs/QC_BEST_OF_N.md).
+OGPO with conservative advantages fine-tunes the SmolVLA action expert and trains a critic to select action chunks. The reference experiment covers LIBERO-10 tasks 0, 2, and 5 with three seeds each. Each run trains for 800 episodes and evaluates the original policy, fine-tuned EMA policy, and critic-steered EMA policy on 100 paired episodes per arm. See the [experiment report](docs/OGPO_CA.md) for results, figures, and settings.
 
-**Final paired evaluation, 100 episodes** (the 50 stored initial states, two noise draws each, same state and noise for both arms): the base policy succeeds 62/100 (Wilson 95% interval 52-71%) and the critic-steered policy 96/100 (90-98%), with 36 episodes that went from failure to success and 2 from success to failure (exact sign test p = 5e-9).
+Create and activate the separate Python 3.10 environment. The requirements install LeRobot 0.4.x and the LIBERO simulator.
 
-![Training curves and final evaluation](docs/figures/qc_training.png)
+```bash
+conda create -n smolvla-flow-rl python=3.10
+conda activate smolvla-flow-rl
+python -m pip install -r requirements.txt
+```
 
-How to read the graphs:
-- Training success and return are the same curve: the reward is the sparse success flag, so each episode's return is 0 or 1. It is the mean of the last 50 training episodes. The first 100 episodes act as the base policy (orange); after that the critic steers, with a 10% random candidate for exploration, so training success runs below the deterministic evaluation.
-- Critic mean Q is the critic's predicted discounted return, and the TD loss is the critic's training loss; both are smoothed over 10 logged points.
-- The bars are the final 100-episode paired evaluation only.
-- Regenerate with `python scripts/plot_qc_results.py RUN_DIR FINAL_EVAL_DIR docs/figures`.
+On first use, complete the LIBERO setup prompt for its asset and dataset paths. For instance, run `python -c "import libero.libero"` in the activated environment. A CUDA GPU with bfloat16 support and working MuJoCo EGL is required for the reference configuration. The launcher downloads the pinned SmolVLA snapshot on first use. Pass `--base_policy /path/to/snapshot` to use a local copy. On multi-GPU hosts, select a CUDA device with `CUDA_VISIBLE_DEVICES` and set `MUJOCO_EGL_DEVICE_ID` to the corresponding EGL index when the device orders differ.
 
+Train and evaluate task 2 with seed 0:
+
+```bash
+python scripts/run_ogpo.py train --task_id 2 --seed 0
+python scripts/run_ogpo.py eval --task_id 2 --seed 0 \
+  --checkpoint_dir runs/ogpo_ca/libero_10/t2_s0
+```
+
+Use `--suite`, `--task_id`, and `--seed` to select a run. Training defaults to four simulators. Use `--num_envs 8` or `--num_envs 16` when memory allows. Use `--resume` with the original training directory to continue from a saved generation. Evaluation accepts local `actor.pt` and `critic.pt` files from the same generation and defaults to three simulators. Both commands accept `--output_dir` and optional `--wandb_mode offline` or `online`. Keep task, seed, and simulator count consistent when reproducing a specific evaluation.
+
+## Integrating LIBERO perturbations
+
+The trainer and evaluator accept an optional `env_factory` keyword in their Python `main` functions. The factory takes the same `(tasks, episode_length, seed)` arguments and returns the same vector-environment tuple as `src/env_libero.py:build_env`. A perturbation branch can supply its own factory or retain its existing hooks in the shared LIBERO environment. For evaluation with custom processors, call `ogpo_eval.evaluate_arms` with a caller-owned environment, processors, prompts, and pretrained model. It runs all three arms with the same state and base-noise assignments and loads the EMA action expert after the base arm. The caller owns environment cleanup. Keep perturbation resets reproducible across arms by seeding them through the environment.
 
 This repository is a course research project on reinforcement-learning post-training for vision-language-action (VLA) policies. The training code is the history of [smolvla_flow_rl](https://github.com/mturan33/smolvla_flow_rl) (Mehmet Turan Yardimci). The upstream README is preserved, unmodified, in [README_UPSTREAM.md](./README_UPSTREAM.md). The tag `flow-rl-baseline` is that upstream commit, `c161af2100610cf9f411bce23ad57180eb771d44`, before the documentation and CI added for this project.
 

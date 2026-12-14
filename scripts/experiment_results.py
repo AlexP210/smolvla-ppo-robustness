@@ -195,6 +195,7 @@ def refresh(kind, root, doc, figures, *, qc_root=None):
                  "| Task | Seed | Warm-up | Base | EMA ODE | EMA + critic | EMA ODE vs base | EMA + critic vs base | EMA + critic vs EMA ODE | QC base → steered |",
                  "|---|---:|---:|---|---|---|---|---|---|---|"])
     count = 0
+    task_results = {0: [], 2: [], 5: []}
     for task in (2, 5, 0):
         for seed in range(3):
             run, evaluation = run_paths(root, task, seed, kind)
@@ -223,6 +224,8 @@ def refresh(kind, root, doc, figures, *, qc_root=None):
                     else:
                         qc_comparison = f'{qc["base"]["successes"]} → {qc["steered"]["successes"]}'
                 fine = result["finetuned_vs_base"]
+                task_results[task].append((result["base"]["successes"], fine["steered"]["successes"],
+                                           result["steered"]["successes"]))
                 lines.append(f'| {task} | {seed} | {warm} | {arm_text(result["base"])} | {arm_text(fine["steered"])} | '
                              f'{arm_text(result["steered"])} | {comparison(fine)} | {comparison(result)} | '
                              f'{comparison(result["steered_vs_finetuned"])} | {qc_comparison} |')
@@ -231,6 +234,14 @@ def refresh(kind, root, doc, figures, *, qc_root=None):
                       Path(sys.modules[plot.__module__].__file__))
             if not fig.exists() or fig.stat().st_mtime < max(p.stat().st_mtime for p in inputs):
                 plot(eps, train, result, fig, kind, task, seed)
+    if kind == "ogpo":
+        lines.extend(["", "### Mean success over validated seeds", "",
+                      "Each line shows base → EMA ODE → EMA with critic, with the final gain in percentage points.", ""])
+        for task, results in task_results.items():
+            if results:
+                base, ema, steered = (sum(arm) / len(results) for arm in zip(*results))
+                lines.append(f"- Task {task} ({len(results)}/3 seeds) · "
+                             f"{base:.1f}% → {ema:.1f}% → {steered:.1f}% ({steered - base:+.1f} pp)")
     lines.extend(["", f"Validated evaluations: **{count}/9**.", "",
                   ""])
     existing = doc.read_text()
