@@ -74,9 +74,11 @@ REGISTRY = {
         "family": "visual", "stage": "image", "randomness": "episode", "descending": False,
         "params": {
             # Spread of the per-channel gains around 1. The hue direction is drawn by the sampler.
+            # Bands from a severity sweep of the base policy on LIBERO-10 tasks 0, 2 and 5. Above 1 the weakest gain goes
+            # negative and the clamp turns that channel off.
             "spread": {"signed": False, **_bands(
-                [(0.02, 0.04), (0.04, 0.06), (0.06, 0.08)],
-                [(0.08, 0.14), (0.14, 0.20), (0.20, 0.28)])},
+                [(0.10, 0.30), (0.30, 0.45), (0.45, 0.60)],
+                [(0.60, 1.00), (1.00, 2.00), (2.00, 3.00)])},
         },
     },
     "gaussian_noise": {
