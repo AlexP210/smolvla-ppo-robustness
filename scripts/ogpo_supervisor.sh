@@ -6,9 +6,13 @@
 set -u
 GPU=$1; OUT=$2; HOURS=$3; shift 3
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-source /user_data/akram/smolvla-ppo-robustness/env.sh
-export PATH=/user_data/akram/miniforge3/envs/smolvla-flow-rl/bin:$PATH PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-SNAP=$(ls -d /user_data/akram/surprise_vla_replan/cache/hf/hub/models--HuggingFaceVLA--smolvla_libero/snapshots/* | head -1)
+export MUJOCO_GL=${MUJOCO_GL:-egl}
+export PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-egl}
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+SNAP=${OGPO_BASE_POLICY:-}
+if [ -z "$SNAP" ]; then
+  SNAP=$(PYTHONPATH="$REPO/scripts${PYTHONPATH:+:$PYTHONPATH}" python -c 'from run_ogpo import resolve_base_policy; print(resolve_base_policy(None))') || exit 1
+fi
 mkdir -p "$OUT"; LOG=$OUT/supervisor.log
 # every retry of this job logs into one wandb run instead of opening a new one
 export WANDB_RUN_ID="$(basename "$OUT")_$(date +%m%d)" WANDB_RESUME=allow

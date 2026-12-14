@@ -720,6 +720,9 @@ def main():
     parser.add_argument("--fast-profiles", action="store_true", help="use the measured fast training profiles")
     parser.add_argument("--wandb-mode", choices=("auto", "online", "offline", "disabled"), default="auto")
     args = parser.parse_args()
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    os.environ.setdefault("PYOPENGL_PLATFORM", "egl")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     args.root = args.root.resolve()
     args.root.mkdir(parents=True, exist_ok=True)
     args.doc = args.doc or args.root / "results.md"
