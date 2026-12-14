@@ -32,7 +32,7 @@ from qc_eval import build_frozen_model, run_eval, set_egl_device_from_cuda_visib
 from qc_wandb import WandbLogger, add_wandb_args  # noqa: E402
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, env_factory=None) -> int:
     ap = argparse.ArgumentParser(description="Paired base / finetuned / steered evaluation of an OGPO+CA run")
     ap.add_argument("--task_id", type=int, required=True)
     ap.add_argument("--suite", default="libero_10")
@@ -56,12 +56,12 @@ def main(argv=None) -> int:
     wb = WandbLogger(args, args.output_dir, mode=args.wandb_mode, project=args.wandb_project,
                      run_name=args.wandb_run_name)
     try:
-        return _main(args, init_states, wb)
+        return _main(args, init_states, wb, env_factory=env_factory)
     finally:
         wb.finish(summary_path=os.path.join(args.output_dir, "summary.json"), critic_path=args.critic)
 
 
-def _main(args, init_states, wb) -> int:
+def _main(args, init_states, wb, *, env_factory=None) -> int:
     set_egl_device_from_cuda_visible()
     from env_libero import build_env, get_task_prompts
     from env_processors import make_processors
@@ -78,9 +78,37 @@ def _main(args, init_states, wb) -> int:
     ema_state = {"live": ck["expert"]["ema"], "ema": ck["expert"]["ema"]}   # evaluation uses the EMA weights
     critic = OgpoCritic.load(args.critic, device=device)
     tasks = [(args.suite, args.task_id)] * args.num_envs
-    ve, _, _, _ = build_env(tasks, args.episode_length, args.seed)
-    env_pre, env_post = make_processors(args.suite, model.lerobot_cfg)
-    prompts = get_task_prompts(ve)
+    ve, _, _, _ = (env_factory or build_env)(tasks, args.episode_length, args.seed)
+    try:
+        env_pre, env_post = make_processors(args.suite, model.lerobot_cfg)
+        base, finetuned, steered, seconds = evaluate_arms(
+            args, model, ema_state, critic, ve, env_pre, env_post, get_task_prompts(ve), device,
+            init_states=init_states,
+        )
+    finally:
+        ve.close()
+
+    summary = summarize(base, steered)
+    summary["finetuned_vs_base"] = {k: v for k, v in summarize(base, finetuned).items() if k != "per_init_state"}
+    summary["seconds"] = seconds
+    summary["args"] = vars(args)
+    with open(os.path.join(args.output_dir, "eval_records.jsonl"), "w") as fh:
+        for r in base + finetuned + steered:
+            fh.write(json.dumps(r) + "\n")
+    with open(os.path.join(args.output_dir, "summary.json"), "w") as fh:
+        json.dump(summary, fh, indent=2)
+    wb.log_eval(summary, 0, 0)
+    print("DONE", json.dumps({"base": summary["base"], "steered": summary["steered"],
+                              "finetuned": summary["finetuned_vs_base"]["steered"]}), flush=True)
+    return 0
+
+
+def evaluate_arms(args, model, ema_state, critic, ve, env_pre, env_post, prompts, device, *, init_states=None):
+    """Evaluate three paired arms on a caller-owned LIBERO vector environment.
+
+    The model starts with the pretrained expert. This replaces its expert with
+    the EMA weights after evaluating the base arm.
+    """
     ids = list(range(args.episodes))
     common = dict(episode_ids=ids, n_candidates=1, chunk_h=args.chunk_h, horizon=args.episode_length,
                   policy_seed=args.seed, env_seed=args.seed, device=device, init_states=init_states)
@@ -112,21 +140,7 @@ def _main(args, init_states, wb) -> int:
 
     steered = run_eval(model, None, ve, env_pre, env_post, prompts, mode="steered", sample_fn=sample_fn,
                        select_fn=select_fn, **{**common, "n_candidates": args.n_candidates})
-    ve.close()
-
-    summary = summarize(base, steered)
-    summary["finetuned_vs_base"] = {k: v for k, v in summarize(base, finetuned).items() if k != "per_init_state"}
-    summary["seconds"] = time.time() - t0
-    summary["args"] = vars(args)
-    with open(os.path.join(args.output_dir, "eval_records.jsonl"), "w") as fh:
-        for r in base + finetuned + steered:
-            fh.write(json.dumps(r) + "\n")
-    with open(os.path.join(args.output_dir, "summary.json"), "w") as fh:
-        json.dump(summary, fh, indent=2)
-    wb.log_eval(summary, 0, 0)
-    print("DONE", json.dumps({"base": summary["base"], "steered": summary["steered"],
-                              "finetuned": summary["finetuned_vs_base"]["steered"]}), flush=True)
-    return 0
+    return base, finetuned, steered, time.time() - t0
 
 
 if __name__ == "__main__":

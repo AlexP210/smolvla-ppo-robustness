@@ -166,14 +166,14 @@ def save_checkpoint(directory, critic, buffer, ema, optimizer, counters, generat
         tmp.replace(link)
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, env_factory=None) -> int:
     args = parse_args(argv)
     set_egl_device_from_cuda_visible()
     os.makedirs(args.output_dir, exist_ok=True)
     wb = WandbLogger(args, args.output_dir, mode=args.wandb_mode, project=args.wandb_project,
                      run_name=args.wandb_run_name)
     try:
-        return _run(args, wb)
+        return _run(args, wb, env_factory=env_factory)
     except BaseException as exc:
         print("FAIL %s: %s" % (type(exc).__name__, exc), flush=True)
         raise
@@ -182,7 +182,7 @@ def main(argv=None) -> int:
                   critic_path=os.path.join(args.output_dir, "critic.pt"))
 
 
-def _run(args, wb) -> int:
+def _run(args, wb, *, env_factory=None) -> int:
     from env_libero import adapt_observation, build_env, get_task_prompts, set_initial_states
     from env_processors import make_processors
     from seeding import train_reset_seeds
@@ -218,7 +218,7 @@ def _run(args, wb) -> int:
     act_dim = int(model.action_env_dim)
     chunk, max_dim = int(model.lerobot_cfg.chunk_size), int(model.lerobot_cfg.max_action_dim)
     tasks = [(args.suite, args.task_id)] * n_envs
-    ve, _, raw, _ = build_env(tasks, args.episode_length, args.seed)
+    ve, _, raw, _ = (env_factory or build_env)(tasks, args.episode_length, args.seed)
     env_pre, env_post = make_processors(args.suite, model.lerobot_cfg)
     prompts = get_task_prompts(ve)
     full_tables = ve.get_attr("_init_states") if args.train_states_list else None
