@@ -68,7 +68,7 @@ def test_spatial_shifts_stay_inside_the_declared_bound() -> None:
 
 
 def test_band_lookup_rejects_bad_requests() -> None:
-    _check(ps.band("brightness", "delta", "seen", 1) == (0.02, 0.05), "band lookup returned the wrong range")
+    _check(ps.band("brightness", "delta", "seen", 1) == (0.02, 0.10), "band lookup returned the wrong range")
     for args in (("nope", "delta", "seen", 1), ("brightness", "nope", "seen", 1),
                  ("brightness", "delta", "nominal", 1), ("brightness", "delta", "seen", 0),
                  ("brightness", "delta", "seen", 4)):
@@ -81,7 +81,7 @@ def test_band_lookup_rejects_bad_requests() -> None:
 
 CONTRACT_EXAMPLE = {
     "schema": "perturbation_v1", "name": "brightness", "family": "visual", "split": "seen",
-    "severity": 2, "params": {"delta": 0.06},
+    "severity": 2, "params": {"delta": 0.11},
 }
 
 
@@ -98,7 +98,7 @@ def test_the_contract_example_loads_with_defaults_filled_in() -> None:
     spec = ps.validate_spec(CONTRACT_EXAMPLE)
     _check(spec["probability"] == 1.0, "probability must default to 1")
     _check(spec["randomness"] == "episode", "brightness must default to episode level randomness")
-    _check(spec["params"] == {"delta": 0.06}, "params must survive validation")
+    _check(spec["params"] == {"delta": 0.11}, "params must survive validation")
     extra = dict(CONTRACT_EXAMPLE, unknown_key="ignored")
     _check("unknown_key" not in ps.validate_spec(extra), "a reader must ignore keys it does not know")
 
@@ -131,7 +131,7 @@ def test_a_document_cannot_be_both_seen_and_unseen() -> None:
 def test_fixed_params_must_sit_in_their_own_band() -> None:
     # The original contract example, delta 0.2 under seen, lies in the unseen range here and must not load.
     _rejects(dict(CONTRACT_EXAMPLE, params={"delta": 0.2}), "outside", "a seen spec with an unseen magnitude")
-    for delta in (-0.06, 0.05, 0.08):
+    for delta in (-0.11, 0.10, 0.125):
         ps.validate_spec(dict(CONTRACT_EXAMPLE, params={"delta": delta}))
     unseen = dict(CONTRACT_EXAMPLE, split="unseen", severity=1)
     _rejects(dict(unseen, params={"delta": 0.06}), "outside", "an unseen spec with a seen magnitude")
@@ -148,7 +148,7 @@ def test_save_and_load_round_trip_keeps_params() -> None:
         ps.save_spec(original, path)
         loaded = ps.load_spec(path)
         _check(loaded == original, "a saved spec must load back equal")
-        _check(loaded["params"] == {"delta": 0.06}, "params must survive the round trip")
+        _check(loaded["params"] == {"delta": 0.11}, "params must survive the round trip")
         bad = copy.deepcopy(original)
         bad["severity"] = 9
         bad_path = os.path.join(folder, "bad.json")

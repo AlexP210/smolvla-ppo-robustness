@@ -37,18 +37,24 @@ also cover the new registry entries (bands, ladder, identity).
 | object_mass_heavy | factor | unseen | reset | 2.5 to 6 / 6 to 15 / 15 to 40 |
 | object_mass_light | factor | seen | reset | 0.5 to 0.8 / 0.3 to 0.5 / 0.1 to 0.3 |
 | object_mass_light | factor | unseen | reset | 0.03 to 0.1 / 0.01 to 0.03 / 0.001 to 0.01 |
-| joint_damping | factor | seen | reset | 1.5 to 2.5 / 2.5 to 4 / 4 to 6 |
-| joint_damping | factor | unseen | reset | 6 to 30 / 30 to 180 / 180 to 1000 |
-| language | tier | seen | instruction | 1 / 1 or 2 / 2 |
-| language | tier | unseen | instruction | 3 / 3 or 4 / 4 |
+| joint_damping | factor | seen | reset | 1.5 to 50 / 50 to 75 / 75 to 135 |
+| joint_damping | factor | unseen | reset | 135 to 250 / 250 to 500 / 500 to 1000 |
+| language | tier | seen | instruction | 1 / 2 / 3 |
+| language | tier | unseen | instruction | 4 / 5 / 6 |
 
 Blur is in pixels of the 256 by 256 camera images, and mass and damping are factors on the simulator's own values, so
 nominal is 1. Mass has two names because its two directions break the policy at different points and the sampler's
 random sign would draw both from one band; the lighter one's ladder decreases, like the obstacle's. Damping keeps only
-its stiffer side, since lowering an already small damping barely changed the policy (7 of 10 at x0.01). Language tiers
-are whole numbers, so two neighbouring severities share a tier and differ in how often the higher one is drawn.
+its stiffer side, since lowering an already small damping barely changed the policy (7 of 10 at x0.01). Language has six
+tiers, one per severity.
 
-How the bands were cut, from the calibration below: seen runs up to the strongest measured value at which the
+Joint damping and language were re-cut on 2026-12-13, together with Akram's brightness and color_shift, from a
+severity sweep of the pretrained policy on LIBERO-10 tasks 0, 2 and 5 (25 to 50 paired episodes per point and task).
+Seen 1, 2 and 3 end where the success rate, relative to the same episodes unperturbed and averaged over the three
+tasks, falls to about 90%, 75% and 60%; unseen covers the rest, down to failure. Object mass and blur keep the
+earlier cut.
+
+The earlier cut, from the calibration below: seen runs up to the strongest measured value at which the
 pretrained policy still kept its unperturbed rate (9 of 10), and unseen runs from there to where it fails, with the
 boundaries between unseen severities on measured values. The seen bands between nominal and that limit were not
 measured and are spaced evenly (geometrically for factors). Language does not fit that rule, since even tier 1 costs
@@ -78,11 +84,11 @@ Checked once on the real simulator, LIBERO-10 task 3, stored initial state 0, wi
 
 `src/perturbation_language.py` replaces the instruction the policy reads with a paraphrase from `src/paraphrases.py`. `perturb_instructions(env_obs, spec, episode_ids, base_seed)` works like `perturb_images`: it returns a copy of the observation dictionary from `adapt_observation` in which only `task_descriptions` is replaced, row by row from each row's episode id.
 
-Each task has four tiers of two hand-written variants, from tier 1 (one verb or preposition swapped) to tier 4 (the goal with no object names). Every paraphrase keeps the task the same, so the simulator, the reward, and the success check are untouched. The tier comes from the severity band and the variant from a seeded draw, so an episode reads the same paraphrase on every decision. The perturbation is episode level only.
+Each task has six tiers of two or three hand-written variants: function word, one content word, synonyms, formatting (capitalised, with or without a full stop), restructured, and minimal (the goal with no object names). The docstring of `src/paraphrases.py` describes each tier and the success rate that placed it. Every paraphrase keeps the task the same, so the simulator, the reward, and the success check are untouched. The tier comes from the severity band and the variant from a seeded draw, so an episode reads the same paraphrase on every decision. The perturbation is episode level only.
 
 The instruction is matched to its task through the table of LIBERO-10 instructions in `paraphrases.ORIGINALS`. An instruction outside that table raises, because passing it through unchanged would read as a policy that is robust to language. Only LIBERO-10 is covered.
 
-Language is the strongest perturbation here. Even seen tier 1 cut task 3 from 9 to 6 of 10, and tier 2 to 2 or 3 of 10. A seen language range may therefore leave PPO little reward to learn from.
+Language is the strongest perturbation here: a single changed verb ("grab" for "pick up") took task 5 from 76% to 0%, and capitalising the instruction alone cut all three tasks to under a third of their rate. Seen 3 (synonyms) keeps only about 45% of the base rate, below the 60% the other perturbations use, because no tier was measured between one word and synonyms.
 
 ## Calibration behind the new ranges
 

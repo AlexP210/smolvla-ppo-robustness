@@ -56,9 +56,10 @@ REGISTRY = {
     "brightness": {
         "family": "visual", "stage": "image", "randomness": "episode", "descending": False,
         "params": {
+            # Seen tops at 90 / 75 / 60 % of the base success rate, from a severity sweep of the darker side.
             "delta": {"signed": True, **_bands(
-                [(0.02, 0.05), (0.05, 0.08), (0.08, 0.12)],
-                [(0.12, 0.20), (0.20, 0.30), (0.30, 0.40)])},
+                [(0.02, 0.10), (0.10, 0.125), (0.125, 0.14)],
+                [(0.14, 0.20), (0.20, 0.30), (0.30, 0.40)])},
         },
     },
     "contrast": {
@@ -74,11 +75,11 @@ REGISTRY = {
         "family": "visual", "stage": "image", "randomness": "episode", "descending": False,
         "params": {
             # Spread of the per-channel gains around 1. The hue direction is drawn by the sampler.
-            # Bands from a severity sweep of the base policy on LIBERO-10 tasks 0, 2 and 5. Above 1 the weakest gain goes
-            # negative and the clamp turns that channel off.
+            # Seen tops at 90 / 75 / 60 % of the base success rate, from a severity sweep of the base policy on
+            # LIBERO-10 tasks 0, 2 and 5. Above 1 the weakest gain is negative and the clamp turns that channel off.
             "spread": {"signed": False, **_bands(
-                [(0.10, 0.30), (0.30, 0.45), (0.45, 0.60)],
-                [(0.60, 1.00), (1.00, 2.00), (2.00, 3.00)])},
+                [(0.10, 0.60), (0.60, 0.76), (0.76, 1.50)],
+                [(1.50, 2.00), (2.00, 2.50), (2.50, 3.00)])},
         },
     },
     "gaussian_noise": {
@@ -166,17 +167,19 @@ REGISTRY = {
     "joint_damping": {
         "family": "dynamics", "stage": "reset", "randomness": "episode", "descending": False,
         "params": {
+            # Seen tops at 90 / 75 / 60 % of the base success rate, from a severity sweep.
             "factor": {"signed": False, **_bands(
-                [(1.5, 2.5), (2.5, 4.0), (4.0, 6.0)],
-                [(6.0, 30.0), (30.0, 180.0), (180.0, 1000.0)])},
+                [(1.5, 50.0), (50.0, 75.0), (75.0, 135.0)],
+                [(135.0, 250.0), (250.0, 500.0), (500.0, 1000.0)])},
         },
     },
     "language": {
         "family": "language", "stage": "instruction", "randomness": "episode", "descending": False,
         "params": {
+            # One tier per severity; see paraphrases.py for what each tier changes.
             "tier": {"signed": False, "integer": True, **_bands(
-                [(1, 1), (1, 2), (2, 2)],
-                [(3, 3), (3, 4), (4, 4)])},
+                [(1, 1), (2, 2), (3, 3)],
+                [(4, 4), (5, 5), (6, 6)])},
         },
     },
 }

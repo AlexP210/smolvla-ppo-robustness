@@ -44,10 +44,12 @@ def test_every_task_has_an_original_and_two_variants_per_tier() -> None:
             _check(len(tiers[tier]) >= 2, "%s tier %d needs two variants" % (key, tier))
             for text in tiers[tier]:
                 _check(text != paraphrases.ORIGINALS[key], "%s tier %d repeats the original" % (key, tier))
+        texts = [text for tier in paraphrases.TIERS for text in tiers[tier]]
+        _check(len(texts) == len(set(texts)), "%s has a sentence in two tiers" % (key,))
 
 
-def test_seen_draws_tiers_one_and_two_and_unseen_draws_three_and_four() -> None:
-    for split, allowed in (("seen", {1, 2}), ("unseen", {3, 4})):
+def test_seen_draws_tiers_one_to_three_and_unseen_draws_four_to_six() -> None:
+    for split, allowed in (("seen", {1, 2, 3}), ("unseen", {4, 5, 6})):
         tiers = set()
         for severity in (1, 2, 3):
             for episode_id in range(40):
@@ -102,7 +104,7 @@ def test_a_combined_spec_applies_its_language_part() -> None:
                 "components": [{"schema": ps.SCHEMA, "name": "blur", "family": "visual", "split": "unseen",
                                 "severity": 1}, _spec("unseen", 3)]}
     out = pl.perturb_instructions(_obs(TASK_3), combined, [6])["task_descriptions"][0]
-    _check(out in paraphrases.PARAPHRASES[("libero_10", 3)][4], "the combined language part was not applied")
+    _check(out in paraphrases.PARAPHRASES[("libero_10", 3)][6], "the combined language part was not applied")
 
 
 def test_an_unknown_instruction_and_a_wrong_row_count_are_errors() -> None:
@@ -129,7 +131,7 @@ def test_language_is_its_own_family_at_the_instruction_stage_and_only_episode_le
 
 def main() -> None:
     test_every_task_has_an_original_and_two_variants_per_tier()
-    test_seen_draws_tiers_one_and_two_and_unseen_draws_three_and_four()
+    test_seen_draws_tiers_one_to_three_and_unseen_draws_four_to_six()
     test_each_row_reads_a_paraphrase_of_its_own_task_at_the_drawn_tier()
     test_a_row_depends_on_its_episode_id_and_not_on_the_batch()
     test_only_the_instructions_change_and_the_input_is_not_written_into()

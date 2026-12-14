@@ -55,12 +55,12 @@ Lengths are in meters, angles are in degrees, and image values use the [0, 1] sc
 
 | Name | Parameter | Split | Applied at | Severity 1 / 2 / 3 |
 | --- | --- | --- | --- | --- |
-| brightness | delta | seen | image | 0.02 to 0.05 / 0.05 to 0.08 / 0.08 to 0.12 |
-| brightness | delta | unseen | image | 0.12 to 0.2 / 0.2 to 0.3 / 0.3 to 0.4 |
+| brightness | delta | seen | image | 0.02 to 0.1 / 0.1 to 0.125 / 0.125 to 0.14 |
+| brightness | delta | unseen | image | 0.14 to 0.2 / 0.2 to 0.3 / 0.3 to 0.4 |
 | contrast | delta | seen | image | 0.03 to 0.08 / 0.08 to 0.14 / 0.14 to 0.2 |
 | contrast | delta | unseen | image | 0.2 to 0.35 / 0.35 to 0.5 / 0.5 to 0.65 |
-| color_shift | spread | seen | image | 0.02 to 0.04 / 0.04 to 0.06 / 0.06 to 0.08 |
-| color_shift | spread | unseen | image | 0.08 to 0.14 / 0.14 to 0.2 / 0.2 to 0.28 |
+| color_shift | spread | seen | image | 0.1 to 0.6 / 0.6 to 0.76 / 0.76 to 1.5 |
+| color_shift | spread | unseen | image | 1.5 to 2 / 2 to 2.5 / 2.5 to 3 |
 | gaussian_noise | sigma | seen | image | 0.005 to 0.01 / 0.01 to 0.02 / 0.02 to 0.03 |
 | gaussian_noise | sigma | unseen | image | 0.03 to 0.05 / 0.05 to 0.08 / 0.08 to 0.12 |
 | distractor_burst | area_fraction | seen | image | 0.01 to 0.02 / 0.02 to 0.03 / 0.03 to 0.05 |
