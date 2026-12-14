@@ -22,9 +22,11 @@ from typing import List, Optional, Sequence
 import torch
 
 try:
+    from .eval_perturbation import add_cli_args as add_perturbation_args, from_cli_args, task_key
     from .init_states import parse_states
     from .qc_eval import build_frozen_model, run_eval, set_egl_device_from_cuda_visible, summarize
 except ImportError:
+    from eval_perturbation import add_cli_args as add_perturbation_args, from_cli_args, task_key
     from init_states import parse_states
     from qc_eval import build_frozen_model, run_eval, set_egl_device_from_cuda_visible, summarize
 
@@ -63,11 +65,14 @@ def build_policy(base_policy: str, device, *, denoise_steps: int, noise_level: f
 
 def paired_eval(trained_model, base_policy: str, ve, env_pre, env_post, prompts, *, episode_ids: Sequence[int],
                 chunk_h: int, horizon: int, seed: int, device, base_denoise_steps: int,
-                init_states: Optional[Sequence[int]] = None, base_records: Optional[List[dict]] = None):
+                init_states: Optional[Sequence[int]] = None, base_records: Optional[List[dict]] = None,
+                perturbation=None, task_key: int = 0):
     """Run the fine-tuned arm (and the pretrained arm unless `base_records` is given). Returns (summary, base,
-    trained). The workers must hold the full initial-state table; training callers re-set their states after."""
+    trained). The workers must hold the full initial-state table; training callers re-set their states after.
+    `perturbation` (an `eval_perturbation.EvalPerturbation`) applies the same per-episode draw to both arms."""
     common = dict(episode_ids=list(episode_ids), n_candidates=1, chunk_h=chunk_h, horizon=horizon,
-                  policy_seed=seed, env_seed=seed, device=device, init_states=init_states)
+                  policy_seed=seed, env_seed=seed, device=device, init_states=init_states,
+                  perturbation=perturbation, task_key=task_key)
     was_training = trained_model.training
     trained_model.eval()
     try:
@@ -92,7 +97,9 @@ def main(argv=None) -> int:
     ap.add_argument("--task_id", type=int, required=True)
     ap.add_argument("--suite", default="libero_10")
     ap.add_argument("--base_policy", required=True)
-    ap.add_argument("--checkpoint_dir", required=True, help="the run's ckpt directory written by train_rlinf_ppo")
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument("--checkpoint_dir", help="the run's ckpt directory written by train_rlinf_ppo (uses latest.txt)")
+    which.add_argument("--checkpoint", help="one checkpoint file, e.g. <run>/ckpt_ep000800.pt or <run>/ckpt/step_N.pt")
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--num_envs", type=int, default=16)
     ap.add_argument("--chunk_h", type=int, default=10)
@@ -102,7 +109,9 @@ def main(argv=None) -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--init_states", default=None,
                     help="initial states to cycle through (episode i uses states[i %% len]); default all 50")
+    add_perturbation_args(ap)
     args = ap.parse_args(argv)
+    condition = from_cli_args(args, ap.error)
     try:
         init_states = parse_states(args.init_states)
     except ValueError as exc:
@@ -117,9 +126,13 @@ def main(argv=None) -> int:
     os.makedirs(args.output_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_policy(args.base_policy, device, denoise_steps=args.denoise_steps, noise_level=0.0, train=False)
-    with open(os.path.join(args.checkpoint_dir, "latest.txt")) as fh:
-        latest = fh.read().strip()
-    payload = torch.load(os.path.join(args.checkpoint_dir, latest), map_location="cpu", weights_only=True)
+    if args.checkpoint:
+        ckpt_path, latest = args.checkpoint, os.path.basename(args.checkpoint)
+    else:
+        with open(os.path.join(args.checkpoint_dir, "latest.txt")) as fh:
+            latest = fh.read().strip()
+        ckpt_path = os.path.join(args.checkpoint_dir, latest)
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     model.load_state_dict(payload["model_state_dict"], strict=True)
     print("  [eval] loaded %s (update %d)" % (latest, int(payload["step"])), flush=True)
     tasks = [(args.suite, args.task_id)] * args.num_envs
@@ -130,9 +143,11 @@ def main(argv=None) -> int:
     summ, base, trained = paired_eval(model, args.base_policy, ve, env_pre, env_post, prompts,
                                       episode_ids=range(args.episodes), chunk_h=args.chunk_h,
                                       horizon=args.episode_length, seed=args.seed, device=device,
-                                      base_denoise_steps=args.denoise_steps, init_states=init_states)
+                                      base_denoise_steps=args.denoise_steps, init_states=init_states,
+                                      perturbation=condition, task_key=task_key(args.suite, args.task_id))
     ve.close()
-    summ.update({"seconds": time.time() - t0, "checkpoint": latest, "args": vars(args)})
+    summ.update({"seconds": time.time() - t0, "checkpoint": os.path.abspath(ckpt_path), "args": vars(args),
+                 "perturbation": None if condition is None else condition.describe()})
     with open(os.path.join(args.output_dir, "eval_records.jsonl"), "w") as fh:
         for r in base + trained:
             fh.write(json.dumps(r) + "\n")

@@ -25,10 +25,14 @@ import torch
 
 try:
     from .eval_noise import env_reset_seed, initial_flow_noise
+    from .eval_perturbation import apply as apply_perturbation, arm, disarm, draws_for, record_fields
+    from .eval_perturbation import add_cli_args as add_perturbation_args, from_cli_args, task_key as make_task_key
     from .init_states import parse_states
     from .qc_sampler import chosen_chunk, env_actions, sample_candidates
 except ImportError:
     from eval_noise import env_reset_seed, initial_flow_noise
+    from eval_perturbation import apply as apply_perturbation, arm, disarm, draws_for, record_fields
+    from eval_perturbation import add_cli_args as add_perturbation_args, from_cli_args, task_key as make_task_key
     from init_states import parse_states
     from qc_sampler import chosen_chunk, env_actions, sample_candidates
 
@@ -208,11 +212,14 @@ def set_egl_device_from_cuda_visible() -> None:
 def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episode_ids: Sequence[int],
              n_candidates: int, chunk_h: int, horizon: int, policy_seed: int, env_seed: int, device,
              candidate_chunk: Optional[int] = None, init_states: Optional[Sequence[int]] = None,
-             sample_fn=None, select_fn=None) -> List[dict]:
+             sample_fn=None, select_fn=None, perturbation=None, task_key: int = 0) -> List[dict]:
     """Run the given episode ids, `ve.num_envs` at a time. mode is 'base' (candidate 0) or 'steered' (argmax).
 
     Episode i starts from `init_states[i % len(init_states)]` (default `i % 50`). The workers must hold the full
-    initial state table."""
+    initial state table.
+
+    `perturbation` is an `eval_perturbation.EvalPerturbation` or None. When set, episode i runs under the draw keyed
+    on (perturbation seed, `task_key`, i), the same draw every arm and every checkpoint gets for that episode."""
     try:
         from .env_libero import adapt_observation
     except ImportError:
@@ -233,13 +240,16 @@ def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episod
         ids = real + [real[-1]] * (n_envs - len(real))
         ve.set_attr("init_state_id", [state_for_episode(i, init_states) for i in ids])
         ve.set_attr("_reset_stride", [0] * n_envs)
+        draws = draws_for(perturbation, [task_key] * n_envs, ids)
+        if perturbation is not None:
+            arm(ve, draws)
         raw, _ = ve.reset(seed=[env_reset_seed(env_seed, i) for i in ids])
         solved = np.zeros(n_envs, dtype=bool)
         finished = np.zeros(n_envs, dtype=bool)
         succ_step = np.full(n_envs, -1, dtype=np.int64)
         finished[len(real):] = True
         for t in range(n_dec):
-            obs = adapt_observation(raw, env_pre, prompts)
+            obs = adapt_observation(apply_perturbation(raw, draws), env_pre, prompts)
             base_noise = initial_flow_noise(policy_seed, ids, t, chunk, dim, device=device)
             gen = torch.Generator(device="cpu")
             gen.manual_seed(int(policy_seed) * 1000003 + rnd * 10007 + t)
@@ -267,7 +277,10 @@ def run_eval(model, critic, ve, env_pre, env_post, prompts, *, mode: str, episod
         for i, eid in enumerate(real):
             records.append({"episode_id": int(eid), "success": bool(solved[i]), "succ_step": int(succ_step[i]),
                             "mode": mode,
-                            "init_state": state_for_episode(eid, init_states)})
+                            "init_state": state_for_episode(eid, init_states),
+                            **({} if perturbation is None else record_fields(perturbation, draws[i]))})
+    if perturbation is not None:
+        disarm(ve)
     return records
 
 
@@ -276,7 +289,10 @@ def main(argv=None) -> int:
     ap.add_argument("--task_id", type=int, required=True)
     ap.add_argument("--suite", default="libero_10")
     ap.add_argument("--base_policy", required=True)
-    ap.add_argument("--critic", required=True, help="critic checkpoint written by train_qc_bon")
+    which = ap.add_mutually_exclusive_group(required=True)
+    which.add_argument("--critic", help="critic checkpoint written by train_qc_bon")
+    which.add_argument("--base_only", action="store_true",
+                       help="evaluate only the pretrained policy (the base arm every paired evaluation shares)")
     ap.add_argument("--output_dir", required=True)
     ap.add_argument("--num_envs", type=int, default=16)
     ap.add_argument("--chunk_h", type=int, default=10)
@@ -293,13 +309,18 @@ def main(argv=None) -> int:
     except ImportError:
         from qc_wandb import WandbLogger, add_wandb_args
     add_wandb_args(ap)
+    add_perturbation_args(ap)
     args = ap.parse_args(argv)
+    condition = from_cli_args(args, ap.error)
+    if args.base_only and args.skip_base:
+        ap.error("--base_only with --skip_base would evaluate nothing")
     try:
         args.init_states_list = parse_states(args.init_states)
     except ValueError as exc:
         raise SystemExit("--init_states: %s" % exc)
     wb = WandbLogger(args, args.output_dir, mode=args.wandb_mode, project=args.wandb_project,
                      run_name=args.wandb_run_name)
+    args.perturbation_condition = condition  # attached after the logger copies args
     try:
         return _main(args, wb)
     finally:
@@ -320,7 +341,7 @@ def _main(args, wb) -> int:
     os.makedirs(args.output_dir, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_frozen_model(args.base_policy, device, args.denoise_steps)
-    critic = QCritic.load(args.critic, device=device)
+    critic = None if args.base_only else QCritic.load(args.critic, device=device)
     tasks = [(args.suite, args.task_id)] * args.num_envs
     ve, _, _, _ = build_env(tasks, args.episode_length, args.seed)
     env_pre, env_post = make_processors(args.suite, model.lerobot_cfg)
@@ -328,24 +349,29 @@ def _main(args, wb) -> int:
     ids = list(range(args.episodes))
     common = dict(episode_ids=ids, n_candidates=args.n_candidates, chunk_h=args.chunk_h,
                   horizon=args.episode_length, policy_seed=args.seed, env_seed=args.seed, device=device,
-                  init_states=args.init_states_list)
+                  init_states=args.init_states_list, perturbation=args.perturbation_condition,
+                  task_key=make_task_key(args.suite, args.task_id))
     t0 = time.time()
-    steered = run_eval(model, critic, ve, env_pre, env_post, prompts, mode="steered", **common)
+    steered = [] if args.base_only else run_eval(model, critic, ve, env_pre, env_post, prompts, mode="steered",
+                                                 **common)
     base = [] if args.skip_base else run_eval(model, None, ve, env_pre, env_post, prompts, mode="base", **common)
     ve.close()
-    if base:
+    if base and steered:
         summary = summarize(base, steered)
     else:
-        k = sum(r["success"] for r in steered)
-        rate, lo, hi = wilson_interval(k, len(steered))
-        summary = {"steered": {"successes": int(k), "rate": rate, "wilson95": [lo, hi]}}
-    summary.update({"seconds": time.time() - t0, "args": vars(args)})
+        arm_name, recs = ("base", base) if base else ("steered", steered)
+        k = sum(r["success"] for r in recs)
+        rate, lo, hi = wilson_interval(k, len(recs))
+        summary = {arm_name: {"successes": int(k), "rate": rate, "wilson95": [lo, hi]}}
+    cond = args.perturbation_condition
+    summary.update({"seconds": time.time() - t0, "perturbation": None if cond is None else cond.describe(),
+                    "args": {k: v for k, v in vars(args).items() if k != "perturbation_condition"}})
     with open(os.path.join(args.output_dir, "eval_records.jsonl"), "w") as fh:
         for r in base + steered:
             fh.write(json.dumps(r) + "\n")
     with open(os.path.join(args.output_dir, "summary.json"), "w") as fh:
         json.dump(summary, fh, indent=2)
-    if "base" in summary:
+    if "base" in summary and "steered" in summary:
         wb.log_eval(summary, 0, 0)
     print("DONE", json.dumps({k: summary[k] for k in ("base", "steered") if k in summary}), flush=True)
     return 0

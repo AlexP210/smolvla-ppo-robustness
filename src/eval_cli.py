@@ -28,6 +28,7 @@ shorter horizon costs nothing and needs no second run.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import sys
@@ -45,6 +46,7 @@ from checkpoint import load_policy_only  # noqa: E402
 from completeness_gate import EvalReading, gate  # noqa: E402
 from env_libero import build_env, get_task_prompts  # noqa: E402
 from env_processors import make_processors  # noqa: E402
+from eval_perturbation import add_cli_args as add_perturbation_args, from_cli_args, task_key  # noqa: E402
 from evaluate import evaluate  # noqa: E402
 from model_setup import build_model  # noqa: E402
 from train_flow_rl import (ADAPTER_ALPHA_DEFAULT, ADAPTER_RANK_DEFAULT,  # noqa: E402
@@ -74,6 +76,11 @@ def parse_args(argv=None):
                    help="simulator reset seed, separate from --seed; unset keeps the historical reset rule")
     p.add_argument("--policy_seed", type=int, default=None,
                    help="initial flow-noise seed, separate from the simulator; unset draws from the global generator")
+    # What the initial flow noise of one worker is keyed on, with --policy_seed. "slot" is the historical rule: the
+    # worker's position in --tasks, so a task's noise changes when the task list changes. "task" keys it on the
+    # task itself, so the same task gets the same noise in every run whatever else is in --tasks.
+    p.add_argument("--noise_key", choices=("slot", "task"), default="slot",
+                   help="key the initial flow noise on the worker slot (historical) or on the task")
     p.add_argument("--denoise_steps", type=int, required=True, help="integration steps of the flow policy")
     p.add_argument("--action_steps", type=int, default=1,
                    help="actions executed from one plan, must match how the run was trained")
@@ -91,9 +98,20 @@ def parse_args(argv=None):
     p.add_argument("--budgets", default="",
                    help="comma separated environment step budgets to read the same evaluation at, in addition to "
                         "the horizon")
-    p.add_argument("--events_name", default="events_eval.jsonl",
-                   help="file the per episode records are appended to, inside the output directory")
-    return p.parse_args(argv)
+    p.add_argument("--events_name", default=None,
+                   help="file the per episode records are appended to, inside the output directory (default "
+                        "events_eval.jsonl, or events_eval_<condition>.jsonl under a perturbation)")
+    add_perturbation_args(p)
+    args = p.parse_args(argv)
+    args.perturbation_condition = from_cli_args(args, p.error)
+    if args.noise_key == "task" and args.policy_seed is None:
+        p.error("--noise_key task needs --policy_seed")
+    if args.noise_key == "task" and args.env_seed is not None:
+        p.error("--noise_key task cannot be combined with --env_seed, which reads the same ids as initial states")
+    if args.events_name is None:
+        cond = args.perturbation_condition
+        args.events_name = "events_eval.jsonl" if cond is None else "events_eval_%s.jsonl" % cond.label
+    return args
 
 
 def parse_budgets(spec: str, horizon: int):
@@ -197,6 +215,19 @@ def main(argv=None):
                              "cpu, no CUDA device was visible; this will be very slow"), flush=True)
     tasks = parse_tasks(args.tasks)
     check_task_args(tasks)
+    episode_ids = None
+    if args.noise_key == "task":
+        episode_ids = [task_key(suite, idx) for suite, idx in tasks]
+        if len(set(episode_ids)) != len(episode_ids):
+            raise SystemExit("--noise_key task needs every task in --tasks to be distinct")
+    condition = args.perturbation_condition
+    if condition is not None:
+        print("  [perturbation] %s: %s, %s split, %s level %d, perturbation seed %d" % (
+            condition.label, condition.name, condition.split,
+            "severity drawn from 1 up to" if condition.mode == "upto" else "every episode at", condition.level,
+            condition.seed), flush=True)
+        with open(os.path.join(args.output_dir, "perturbation_%s.json" % condition.label), "w") as fh:
+            json.dump(condition.describe(), fh, indent=2)
 
     cfg = SmolVLAConfig(
         model_path=args.base_policy,
@@ -239,7 +270,8 @@ def main(argv=None):
         evaluate(model, ve, env_pre, env_post, prompts, tasks,
                  episodes_per_task=args.episodes, seed=args.seed, horizon=args.horizon,
                  device=device, events_path=events_path, n_action_steps=args.action_steps,
-                 cycle=step, env_seed=args.env_seed, policy_seed=args.policy_seed)
+                 cycle=step, env_seed=args.env_seed, policy_seed=args.policy_seed,
+                 episode_ids=episode_ids, perturbation=condition)
     finally:
         ve.close()
 

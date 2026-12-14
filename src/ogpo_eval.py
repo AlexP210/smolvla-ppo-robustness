@@ -26,6 +26,7 @@ import torch
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from eval_perturbation import add_cli_args as add_perturbation_args, from_cli_args, task_key  # noqa: E402
 from init_states import parse_states  # noqa: E402
 from ogpo_agent import ExpertEMA, OgpoCritic, enable_sdpa, expert_params, sample_candidates_ogpo  # noqa: E402
 from qc_eval import build_frozen_model, run_eval, set_egl_device_from_cuda_visible, summarize  # noqa: E402
@@ -49,12 +50,15 @@ def main(argv=None, *, env_factory=None) -> int:
     ap.add_argument("--denoise_steps", type=int, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--init_states", default=None)
+    add_perturbation_args(ap)
     add_wandb_args(ap)
     args = ap.parse_args(argv)
+    condition = from_cli_args(args, ap.error)  # validated before any work; attached after the logger copies args
     init_states = parse_states(args.init_states)
     os.makedirs(args.output_dir, exist_ok=True)
     wb = WandbLogger(args, args.output_dir, mode=args.wandb_mode, project=args.wandb_project,
                      run_name=args.wandb_run_name)
+    args.perturbation_condition = condition
     try:
         return _main(args, init_states, wb, env_factory=env_factory)
     finally:
@@ -91,7 +95,9 @@ def _main(args, init_states, wb, *, env_factory=None) -> int:
     summary = summarize(base, steered)
     summary["finetuned_vs_base"] = {k: v for k, v in summarize(base, finetuned).items() if k != "per_init_state"}
     summary["seconds"] = seconds
-    summary["args"] = vars(args)
+    cond = args.perturbation_condition
+    summary["perturbation"] = None if cond is None else cond.describe()
+    summary["args"] = {k: v for k, v in vars(args).items() if k != "perturbation_condition"}
     with open(os.path.join(args.output_dir, "eval_records.jsonl"), "w") as fh:
         for r in base + finetuned + steered:
             fh.write(json.dumps(r) + "\n")
@@ -111,7 +117,9 @@ def evaluate_arms(args, model, ema_state, critic, ve, env_pre, env_post, prompts
     """
     ids = list(range(args.episodes))
     common = dict(episode_ids=ids, n_candidates=1, chunk_h=args.chunk_h, horizon=args.episode_length,
-                  policy_seed=args.seed, env_seed=args.seed, device=device, init_states=init_states)
+                  policy_seed=args.seed, env_seed=args.seed, device=device, init_states=init_states,
+                  perturbation=getattr(args, "perturbation_condition", None),
+                  task_key=task_key(args.suite, args.task_id))
     t0 = time.time()
 
     # arm 1: original weights, run before the expert is cast to float32 so it is numerically the QC base arm

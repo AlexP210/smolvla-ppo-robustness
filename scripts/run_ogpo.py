@@ -54,6 +54,9 @@ def parse_args(argv=None):
         else:
             command.add_argument("--episodes", type=int, default=EVAL_EPISODES)
             command.add_argument("--checkpoint_dir", type=Path, required=True)
+            sys.path.insert(0, str(REPO / "src"))
+            from eval_perturbation import add_cli_args as add_perturbation_args
+            add_perturbation_args(command)
     args = parser.parse_args(argv)
     if args.num_envs < 1:
         parser.error("--num_envs must be positive")
@@ -61,6 +64,9 @@ def parse_args(argv=None):
         parser.error("episode count must be positive")
     if args.command == "train" and not 0.0 <= args.perturb_prob <= 1.0:
         parser.error("--perturb_prob must be in [0, 1]")
+    if args.command == "eval":
+        from eval_perturbation import from_cli_args
+        args.perturbation_condition = from_cli_args(args, parser.error)
     return args
 
 
@@ -70,6 +76,8 @@ def command_args(args, base):
         run_name += f"_p{args.perturb_prob:g}_{args.perturb_band}"
     if args.command == "eval":
         run_name += "_eval"
+        if args.perturbation_condition is not None:
+            run_name += "_" + args.perturbation_condition.label
     output = args.output_dir or Path("runs") / "ogpo_ca" / args.suite / run_name
     common = ["--base_policy", base, "--suite", args.suite, "--task_id", str(args.task_id),
               "--seed", str(args.seed), "--output_dir", str(output), "--wandb_mode", args.wandb_mode,
@@ -82,8 +90,13 @@ def command_args(args, base):
                          *(["--resume"] if args.resume else [])]
     generation = args.checkpoint_dir / "checkpoint"
     checkpoint = generation.resolve() if generation.is_symlink() else args.checkpoint_dir
+    perturb = []
+    cond = args.perturbation_condition
+    if cond is not None:
+        perturb = ["--perturbation", cond.name, "--perturb_%s" % cond.mode, str(cond.level),
+                   "--perturb_split", cond.split, "--perturbation_seed", str(cond.seed)]
     return common + ["--num_envs", str(args.num_envs), "--episodes", str(args.episodes),
-                     "--actor", str(checkpoint / "actor.pt"), "--critic", str(checkpoint / "critic.pt")]
+                     "--actor", str(checkpoint / "actor.pt"), "--critic", str(checkpoint / "critic.pt"), *perturb]
 
 
 def main(argv=None):

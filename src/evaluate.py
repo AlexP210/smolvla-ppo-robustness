@@ -31,10 +31,12 @@ import torch
 try:
     from .env_libero import adapt_observation, set_initial_states, terminal_success
     from .eval_noise import env_reset_seed, initial_flow_noise, resolve_episode_ids
+    from .eval_perturbation import apply as apply_perturbation, arm, disarm, draws_for, record_fields, task_key
     from .rollout import exec_action
 except ImportError:
     from env_libero import adapt_observation, set_initial_states, terminal_success
     from eval_noise import env_reset_seed, initial_flow_noise, resolve_episode_ids
+    from eval_perturbation import apply as apply_perturbation, arm, disarm, draws_for, record_fields, task_key
     from rollout import exec_action
 
 N_INIT_STATES = 50  # how many stored starting configurations the suite provides
@@ -46,7 +48,7 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
              events_path: Optional[str] = None, n_action_steps: int = 1,
              cycle: Optional[int] = None,
              env_seed: Optional[int] = None, policy_seed: Optional[int] = None,
-             episode_ids: Optional[Sequence[int]] = None) -> float:
+             episode_ids: Optional[Sequence[int]] = None, perturbation=None) -> float:
     """Run a fixed number of episodes per task and return the pooled success rate.
 
     One episode per task runs in each batch, so the batch index and the task together identify an episode. Every
@@ -62,6 +64,12 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
     global noise draw are the historical ones, including their dependence on the batch width. Set them and each
     episode id gets its own reset seed and its own standard-normal flow noise, neither of which depends on the
     other ids in the batch. The integration itself is still the deterministic Euler step.
+
+    `perturbation` is an `eval_perturbation.EvalPerturbation` or None. When set, the episode of task t in batch b
+    runs under the draw keyed on (perturbation seed, t, b): joint damping is handed to the worker before its reset,
+    and image perturbations are applied to the raw frames before every decision. The draw depends on neither the
+    weights nor the worker slot, so every checkpoint meets the same perturbation in the same episode. With None the
+    episodes are exactly the nominal ones; the records only gain `init_state_id` and `perturbation: null`.
 
     `horizon` counts ENVIRONMENT STEPS, the same unit the episode cap uses, and so does the recorded success step.
     That has to be said because the loop below is over decisions, and each decision executes several environment
@@ -84,6 +92,7 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
     attempts = np.zeros(len(tasks), dtype=np.int64)
 
     pinned = env_seed is not None or policy_seed is not None
+    tkeys = [task_key(suite, int(tid)) for suite, tid in tasks]
     ids = resolve_episode_ids(episode_ids, n_envs) if pinned else None
     steps_per_decision = max(1, int(n_action_steps))
     n_decisions = max(1, int(horizon) // steps_per_decision)
@@ -106,6 +115,9 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
                 reset_seeds = [env_reset_seed(env_seed, ids[i], batch) for i in range(n_envs)]
                 ve.set_attr("init_state_id", [int(ids[i]) % N_INIT_STATES for i in range(n_envs)])
                 ve.set_attr("_reset_stride", [0] * n_envs)
+            draws = draws_for(perturbation, tkeys, [batch] * n_envs)
+            if perturbation is not None:
+                arm(ve, draws)
             raw, _ = ve.reset(seed=reset_seeds)
 
             solved = np.zeros(n_envs, dtype=bool)
@@ -113,7 +125,7 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
             success_step = np.full(n_envs, -1, dtype=int)
 
             for t in range(n_decisions):
-                obs = adapt_observation(raw, env_pre, task_prompts)
+                obs = adapt_observation(apply_perturbation(raw, draws), env_pre, task_prompts)
                 noise = None
                 if policy_seed is not None:
                     noise = initial_flow_noise(
@@ -157,8 +169,12 @@ def evaluate(model, ve, env_pre, env_post, task_prompts, tasks: Sequence[Tuple[s
                         record["horizon"] = int(n_decisions * steps_per_decision)
                         record["decisions"] = int(n_decisions)
                         record["steps_per_decision"] = int(steps_per_decision)
+                        record["init_state_id"] = (int(ids[i]) if env_seed is not None else int(batch)) % N_INIT_STATES
+                        record.update(record_fields(perturbation, draws[i]))
                         fh.write(json.dumps(record) + "\n")
     finally:
+        if perturbation is not None:
+            disarm(ve)
         model.config.noise_method = prev_method
         model.lerobot_cfg.num_steps = prev_steps
         if was_training:
