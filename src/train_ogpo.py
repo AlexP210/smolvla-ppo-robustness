@@ -19,6 +19,7 @@ import math
 import os
 from pathlib import Path
 import random
+import shutil
 import sys
 import time
 
@@ -171,6 +172,11 @@ def save_checkpoint(directory, critic, buffer, ema, optimizer, counters, generat
         tmp = generation / f".{name}.link"
         tmp.symlink_to(Path("checkpoint") / name)
         tmp.replace(link)
+    # Each generation is about 2 GB, so keep only the one just published. Older ones, half-written ones left
+    # by a crash, and legacy copies are removed only after the new one is complete and linked.
+    for old in generations.iterdir():
+        if old != generation and old.is_dir():
+            shutil.rmtree(old)
 
 
 def main(argv=None, *, env_factory=None) -> int:

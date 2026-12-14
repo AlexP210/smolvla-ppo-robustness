@@ -125,8 +125,11 @@ def test_failed_checkpoint_preserves_previous_generation(tmp_path):
     assert_raises(OSError, lambda: save_checkpoint(tmp_path, Writable(), Unwritable(), ema, opt, {"actor_steps": 2}))
     assert (tmp_path / "checkpoint").resolve() == previous
     assert json.loads((tmp_path / "train_state.json").read_text())["actor_steps"] == 1
-    save_checkpoint(tmp_path, Writable(), Writable(), ema, opt, {"actor_steps": 2})
     assert (previous / "actor.pt").is_file()
+    save_checkpoint(tmp_path, Writable(), Writable(), ema, opt, {"actor_steps": 2})
+    # Once a newer generation is published, the old one and the half-written one are removed.
+    assert not previous.exists()
+    assert list((tmp_path / "checkpoints").iterdir()) == [(tmp_path / "checkpoint").resolve()]
     assert json.loads((tmp_path / "train_state.json").read_text())["actor_steps"] == 2
 
 
