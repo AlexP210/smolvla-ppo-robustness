@@ -38,6 +38,11 @@ The two image perturbations are applied to the raw camera frames before they ent
 
 The trainer and evaluator accept an optional `env_factory` keyword in their Python `main` functions. The factory takes the same `(tasks, episode_length, seed)` arguments and returns the same vector-environment tuple as `src/env_libero.py:build_env`. A perturbation branch can supply its own factory or retain its existing hooks in the shared LIBERO environment. For evaluation with custom processors, call `ogpo_eval.evaluate_arms` with a caller-owned environment, processors, prompts, and pretrained model. It runs all three arms with the same state and base-noise assignments and loads the EMA action expert after the base arm. The caller owns environment cleanup. Keep perturbation resets reproducible across arms by seeding them through the environment.
 
+## RLinf PPO and GRPO on the same tasks (in progress)
+
+The PPO arm of the method comparison is RLinf's published LIBERO PPO recipe (its 64-episode quickstart configuration), ported to SmolVLA. It runs on QC's tasks (`libero_10` 2, 5 and 0), with QC's 800-episode budget and QC's paired evaluation. RLinf's LIBERO GRPO recipe is available from the same entry point, `src/train_rlinf_ppo.py --recipe grpo` (or `grpo_standard`). Settings, deviations from RLinf and how to run it: [docs/RLINF_PPO.md](./docs/RLINF_PPO.md). No results yet.
+
+
 This repository is a course research project on reinforcement-learning post-training for vision-language-action (VLA) policies. The training code is the history of [smolvla_flow_rl](https://github.com/mturan33/smolvla_flow_rl) (Mehmet Turan Yardimci). The upstream README is preserved, unmodified, in [README_UPSTREAM.md](./README_UPSTREAM.md). The tag `flow-rl-baseline` is that upstream commit, `c161af2100610cf9f411bce23ad57180eb771d44`, before the documentation and CI added for this project.
 
 The previous LeRobot 0.7.1 line is not in this branch. It is `archive/lerobot-0.7.1`, the same commit as GitHub's current `main` (`462e4571`). The tag `original-baseline` (`b07adcc5e3ce42c26a248236dbb3571f84c28c43`) marks the LeRobot commit that line started from. The two histories are not merged.
