@@ -47,6 +47,10 @@ def parse_args(argv=None):
             command.add_argument("--actor_microbatch", type=int, choices=(4, 8), default=4)
             command.add_argument("--max_episodes", type=int, default=TRAIN_EPISODES)
             command.add_argument("--resume", action="store_true")
+            command.add_argument("--perturb_prob", type=float, default=0.0,
+                                 help="probability that a training episode is perturbed")
+            command.add_argument("--perturb_band", choices=("seen1", "seen2", "seen3"), default="seen1",
+                                 help="highest seen severity of a perturbed episode")
         else:
             command.add_argument("--episodes", type=int, default=EVAL_EPISODES)
             command.add_argument("--checkpoint_dir", type=Path, required=True)
@@ -55,11 +59,15 @@ def parse_args(argv=None):
         parser.error("--num_envs must be positive")
     if (args.max_episodes if args.command == "train" else args.episodes) < 1:
         parser.error("episode count must be positive")
+    if args.command == "train" and not 0.0 <= args.perturb_prob <= 1.0:
+        parser.error("--perturb_prob must be in [0, 1]")
     return args
 
 
 def command_args(args, base):
     run_name = f"t{args.task_id}_s{args.seed}"
+    if args.command == "train" and args.perturb_prob > 0:
+        run_name += f"_p{args.perturb_prob:g}_{args.perturb_band}"
     if args.command == "eval":
         run_name += "_eval"
     output = args.output_dir or Path("runs") / "ogpo_ca" / args.suite / run_name
@@ -70,6 +78,7 @@ def command_args(args, base):
         return common + ["--max_episodes", str(args.max_episodes), "--actor_batch", str(ACTOR_BATCH),
                          "--group", str(GROUP), "--abort_on_collapse", *ACTOR_FLAGS,
                          *fast_train_flags(args.num_envs, args.actor_microbatch),
+                         "--perturb_prob", str(args.perturb_prob), "--perturb_band", args.perturb_band,
                          *(["--resume"] if args.resume else [])]
     generation = args.checkpoint_dir / "checkpoint"
     checkpoint = generation.resolve() if generation.is_symlink() else args.checkpoint_dir

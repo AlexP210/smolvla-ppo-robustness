@@ -24,6 +24,16 @@ python scripts/run_ogpo.py eval --task_id 2 --seed 0 \
 
 Use `--suite`, `--task_id`, and `--seed` to select a run. Training defaults to four simulators. Use `--num_envs 8` or `--num_envs 16` when memory allows. Use `--resume` with the original training directory to continue from a saved generation. Evaluation accepts local `actor.pt` and `critic.pt` files from the same generation and defaults to three simulators. Both commands accept `--output_dir` and optional `--wandb_mode offline` or `online`. Keep task, seed, and simulator count consistent when reproducing a specific evaluation.
 
+### Training under perturbation
+
+`train` accepts `--perturb_prob P` (default 0, no perturbation) and `--perturb_band seen1|seen2|seen3` (default `seen1`). Each training episode is perturbed with probability `P`. A perturbed episode gets one of three perturbations, chosen uniformly: darker images (`brightness`, always negative), `color_shift`, or stiffer arm joints (`joint_damping`). Its severity is chosen uniformly from seen 1 up to the band given, and its magnitude is drawn inside that severity's range in `src/perturbation_spec.py`. Evaluation stays unperturbed. A run with `P` above 0 is named `t{task}_s{seed}_p{P}_{band}`, so it does not share a directory with the nominal run.
+
+```bash
+python scripts/run_ogpo.py train --task_id 2 --seed 0 --perturb_prob 0.5 --perturb_band seen2
+```
+
+The two image perturbations are applied to the raw camera frames before they enter the replay buffer, so the policy, the critic, and later actor updates all see the same perturbed frames. Damping is applied by each simulator worker when it resets, and each worker holds its next episode's draw ahead of time because a new episode starts inside the step that ends the previous one. Every episode record in `metrics.jsonl` names its perturbation, severity, and value. The draws come from one seeded stream that is saved with the checkpoint, so `--resume` continues it. The code is in `src/ogpo_perturb.py`.
+
 ## Integrating LIBERO perturbations
 
 The trainer and evaluator accept an optional `env_factory` keyword in their Python `main` functions. The factory takes the same `(tasks, episode_length, seed)` arguments and returns the same vector-environment tuple as `src/env_libero.py:build_env`. A perturbation branch can supply its own factory or retain its existing hooks in the shared LIBERO environment. For evaluation with custom processors, call `ogpo_eval.evaluate_arms` with a caller-owned environment, processors, prompts, and pretrained model. It runs all three arms with the same state and base-noise assignments and loads the EMA action expert after the base arm. The caller owns environment cleanup. Keep perturbation resets reproducible across arms by seeding them through the environment.

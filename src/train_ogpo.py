@@ -32,6 +32,7 @@ from init_states import parse_states, restrict_train_states  # noqa: E402
 from ogpo_agent import (ExpertEMA, OgpoCritic, actor_update, cosine_restart_lr, enable_sdpa, expert_params,  # noqa: E402
                         sample_candidates_ogpo)
 from ogpo_buffer import OgpoBuffer, flatten_raw  # noqa: E402
+from ogpo_perturb import BANDS, EpisodePerturber, Schedule, perturb_raw, summary  # noqa: E402
 from qc_buffer import fold_chunk  # noqa: E402
 from qc_eval import build_frozen_model, set_egl_device_from_cuda_visible, step_chunk  # noqa: E402
 from qc_wandb import WandbLogger, add_wandb_args  # noqa: E402
@@ -95,12 +96,18 @@ def parse_args(argv=None):
     p.add_argument("--actor_every", type=int, default=1, help="decision batches between actor updates")
     p.add_argument("--actor_updates", type=int, default=1, help="actor updates per decision batch")
     p.add_argument("--train_states", default=None)
+    p.add_argument("--perturb_prob", type=float, default=0.0,
+                   help="probability that a training episode is perturbed (darker, color shift or joint damping)")
+    p.add_argument("--perturb_band", choices=sorted(BANDS), default="seen1",
+                   help="highest seen severity a perturbed episode can draw")
     add_wandb_args(p)
     args = p.parse_args(argv)
     if args.actor_every < 1:
         p.error("--actor_every must be positive")
     if args.actor_microbatch < 0:
         p.error("--actor_microbatch must be nonnegative")
+    if not 0.0 <= args.perturb_prob <= 1.0:
+        p.error("--perturb_prob must be in [0, 1]")
     args.train_states_list = parse_states(args.train_states)
     if args.bc_batch <= 0:
         args.bc_batch = args.actor_batch
@@ -252,10 +259,27 @@ def _run(args, wb, *, env_factory=None) -> int:
     if resumed:
         counters.update(json.load(open(state_path)))
         counters.pop("split", None)
+    schedule = None
+    if args.perturb_prob > 0:
+        # The episodes running now started before any perturbation was armed, so reset them under their draws.
+        schedule = Schedule(EpisodePerturber(args.perturb_prob, args.perturb_band, args.seed,
+                                             counters.get("perturb_state")), n_envs)
+        counters.setdefault("perturbed_episodes", 0)
+        ve.set_attr("reset_params", schedule.worker_params("current"))
+    if resumed or schedule is not None:
         raw, _ = ve.reset(seed=train_reset_seeds(args.seed, counters["next_ep_id"] + 1, n_envs))
-        print("  [resume] %s" % counters, flush=True)
+    if schedule is not None:
+        schedule.arm_next()
+        ve.set_attr("reset_params", schedule.worker_params("next"))
+        print("  [perturb] p %.3g, up to %s, first episodes %s" % (
+            args.perturb_prob, args.perturb_band, [summary(x)["perturbation"] for x in schedule.current]),
+            flush=True)
+    if resumed:
+        print("  [resume] %s" % {k: v for k, v in counters.items() if k != "perturb_state"}, flush=True)
 
     def save_all():
+        if schedule is not None:
+            counters["perturb_state"] = schedule.perturber.state()
         if critic is not None:
             save_checkpoint(args.output_dir, critic, buf, ema, actor_opt, counters, gen)
 
@@ -330,6 +354,8 @@ def _run(args, wb, *, env_factory=None) -> int:
         if args.post_warm_episodes and counters["post_warm_episodes"] >= args.post_warm_episodes:
             stop_reason = "post_warm_episodes"; break  # noqa: E702
 
+        if schedule is not None:
+            raw = perturb_raw(raw, schedule.current)
         raw_leaves = {k: np.array(v, copy=True) for k, v in flatten_raw(raw).items()}
         obs = adapt_observation(raw, env_pre, prompts)
         t_s0 = time.time()
@@ -396,7 +422,8 @@ def _run(args, wb, *, env_factory=None) -> int:
 
         trunc_end = ended & ~terminal
         if trunc_end.any():
-            nobs = adapt_observation(out["next_raw"], env_pre, prompts)
+            next_raw = perturb_raw(out["next_raw"], schedule.current) if schedule is not None else out["next_raw"]
+            nobs = adapt_observation(next_raw, env_pre, prompts)
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_cuda):
                 nres = sample_candidates_ogpo(model, ema, nobs, n_cand, h, sigma0=args.sigma0, generator=gen)
             nxt = to_cpu(nres)
@@ -427,13 +454,20 @@ def _run(args, wb, *, env_factory=None) -> int:
             win_succ.append(int(terminal[i]))
             if terminal[i]:
                 buf.mark_success(torch.as_tensor(ep_rows[i], dtype=torch.long), int(ep_id[i]))
-            log({"type": "episode", "episode": counters["episodes"], "success": bool(terminal[i]),
-                 "decisions": len(ep_rows[i]), "env_steps": counters["env_steps"], "steered": bool(steering),
-                 "fully_steered": fully_steered})
+            record = {"type": "episode", "episode": counters["episodes"], "success": bool(terminal[i]),
+                      "decisions": len(ep_rows[i]), "env_steps": counters["env_steps"], "steered": bool(steering),
+                      "fully_steered": fully_steered}
+            if schedule is not None:
+                record.update(summary(schedule.current[i]))
+                counters["perturbed_episodes"] += int(schedule.current[i] is not None)
+            log(record)
             ep_id[i] = counters["next_ep_id"]
             counters["next_ep_id"] += 1
             ep_rows[i] = []
             episode_steered[i] = None
+        if schedule is not None and schedule.advance(np.flatnonzero(ended).tolist()):
+            # The ended workers have already reset into the draws that were armed; arm the ones after those.
+            ve.set_attr("reset_params", schedule.worker_params("next"))
         raw = out["raw"]
         if args.abort_on_collapse and collapsed(counters["recent_steered"], counters["warm_successes"],
                                                 counters["warm_episodes"]):
