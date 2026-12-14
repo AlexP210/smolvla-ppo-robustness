@@ -3,11 +3,17 @@
 # free memory. Jobs are lines of a job file:
 #   pilot T          short run (150 episodes, wandb off) on task T; writes PASS or FAIL from the warm-up success rate
 #   train T S        800 episodes at UTD 4 on task T seed S, then the 100-episode paired eval (50 states x 2 draws)
+#   ogpo T S         one row in the gated OGPO matrix (separate queue and run directories)
 #   (train jobs for tasks 5 and 0 wait for pilot_tT/PASS; a FAIL blocks them and is reported in queue.log)
 # usage: qc_queue.sh JOBFILE [GPU_LIST, default 0,1,2,3,4,5]
 set -u
-JOBS=$1; GPUS=${2:-0,1,2,3,4,5}
+JOBS=$1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+FIRST_KIND=$(awk 'NF && $1 !~ /^#/ {print $1; exit}' "$JOBS")
+if [ "$FIRST_KIND" = ogpo ]; then
+  exec python -u "$REPO/scripts/ogpo_queue.py" "$@"
+fi
+GPUS=${2:-0,1,2,3,4,5}
 RUNS=${QC_RUNS:-/user_data/akram/smolvla-ppo-robustness/runs/qc_bon}
 Q=$RUNS/queue; mkdir -p "$Q/locks" "$Q/done"
 LOG=$Q/queue.log
