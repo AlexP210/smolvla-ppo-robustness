@@ -42,7 +42,6 @@ This repository is forked from [smolvla_flow_rl](https://github.com/mturan33/smo
 
 ### Requirements
 
-> [!IMPORTANT]
 > A CUDA GPU with bfloat16 support and working MuJoCo EGL is required for the reference configuration.
 
 ### Instructions
@@ -55,7 +54,6 @@ conda activate smolvla-flow-rl
 python -m pip install -r requirements.txt
 ```
 
-> [!NOTE]
 > On first use, run `python -c "import libero.libero"` in the activated environment to complete the Libero set-up prompt.
 
 ---
