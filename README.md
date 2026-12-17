@@ -25,10 +25,9 @@ This repository is forked from [smolvla_flow_rl](https://github.com/mturan33/smo
 
 ### Research Questions
 
-- Does nominal RL post-training improve robustness beyond nominal task success?
-- Does exposure to perturbations during RL training improve robustness?
-- Do robustness improvements generalize to unseen perturbations?
-- What are the trade-offs between nominal performance, robustness, and learning efficiency?
+1. Which RL algorithms effectively improve pretrained VLA performance?
+2. Does nominal RL post-training improve robustness to distribution shifts?
+3. Can perturbation-aware RL further improve robustness?
 
 <p align="center">
   <img src="./docs/images/results/robustness_by_level.png" alt="Success rate vs perturbation level for the pretrained SmolVLA, nominal OGPO and perturbation-trained OGPO (DR p=0.5, levels up to 2), mean over LIBERO-10 tasks 0, 2 and 5" width="100%">
