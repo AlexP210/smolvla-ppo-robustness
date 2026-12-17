@@ -1,30 +1,35 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below, and cite the upstream work it builds on."
-title: "smolvla_flow_rl: online reinforcement learning fine tuning for flow matching vision language action policies"
+title: "Robustness of Vision-Language-Action Models through Reinforcement Learning Post-Training"
 abstract: >-
-  An engineering substrate for online reinforcement learning fine tuning of a flow matching vision language
-  action policy on a single consumer GPU. Provides a stochastic sampler that yields a tractable action
-  likelihood without modifying the pretrained action head, a policy gradient update that grades the executed
-  action, a process isolated simulator harness with a sparse terminal reward, a deterministic evaluation entry
-  point with a completeness gate, and a written verification protocol.
+  Code for the Don't Stop BeLEAFing team's ECE1508 course project. RL post-training (PPO, GRPO, Q-Chunking and
+  OGPO) of the LIBERO-pretrained SmolVLA checkpoint on select LIBERO-10 tasks, with test-time and training-time
+  visual and dynamics perturbations to measure and improve robustness under out-of-distribution conditions.
 type: software
 authors:
-  - family-names: "Yardimci"
-    given-names: "Mehmet Turan"
+  - name: "Don't Stop BeLEAFing team (ECE1508)"
 license: Apache-2.0
-# The release date rather than a bare year: CFF 1.2.0 has no year key at the root, and a file carrying one is
-# rejected by the schema. Renderers take the year from here, so APA and BibTeX both read 2026.
-date-released: "2026-07-29"
-repository-code: "https://github.com/mturan33/smolvla_flow_rl"
-url: "https://github.com/mturan33/smolvla_flow_rl"
+date-released: "2026-12-16"
+repository-code: "https://github.com/AlexP210/smolvla-ppo-robustness"
+url: "https://mpourkeshavarz.github.io/RL-Project/"
 keywords:
   - robotics
   - reinforcement learning
   - vision language action
-  - flow matching
-  - reproducibility
+  - robustness
+  - domain randomization
 
 references:
+  - type: software
+    title: "smolvla_flow_rl: online reinforcement learning fine tuning for flow matching vision language action policies"
+    year: 2026
+    authors:
+      - family-names: "Yardimci"
+        given-names: "Mehmet Turan"
+    repository-code: "https://github.com/mturan33/smolvla_flow_rl"
+    notes: >-
+      The upstream repository this project is forked from.
+
   - type: article
     title: "RLinf: Flexible and Efficient Large-scale Reinforcement Learning via Macro-to-Micro Flow Transformation"
     year: 2025

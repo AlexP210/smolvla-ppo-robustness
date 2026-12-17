@@ -15,7 +15,7 @@ loss over shuffled global batches, accumulating micro batches (rlinf_ppo.run_upd
 projections train with AdamW; the vision-language backbone is frozen. Sampling uses one random stochastic flow
 step (`flow_sde`, `--noise_level`), the update recomputes that step's likelihood.
 
-Matched to the QC best-of-N runs (docs/QC_BEST_OF_N.md): same checkpoint, one task, chunk h=10, 520-step episodes,
+Matched to the QC best-of-N runs: same checkpoint, one task, chunk h=10, 520-step episodes,
 10 denoising steps, all 50 initial states, seed 0, an episode budget, and the same paired evaluation.
 
 Importable without a GPU or the simulator; heavy imports happen inside main().

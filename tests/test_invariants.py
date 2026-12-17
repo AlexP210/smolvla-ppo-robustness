@@ -10,8 +10,7 @@ The rest of those, behavioural parity and cross process reproducibility, are mar
 are for a reader to perform; nothing here or in the example performs them.
 
 Some of them import the trainer, which imports the simulator package, so that package must be installed and its
-one time question already answered. `scripts/run_gates.sh` checks for that and prints the one line remedy; run
-this file directly and you get the simulator's own error instead.
+one time question already answered; otherwise you get the simulator's own error.
 
 Every gate here is also given the defect it exists to catch and required to fail on it. A gate that has only
 ever passed has not been tested.
@@ -229,111 +228,6 @@ def test_completeness_gate_refuses_mixed_cycles():
         return check("mixed cycles refused unless one is named", ok,
                      "%s | cycle5=%s cycle10=%s" % (blind.status, picked.success_rate(),
                                                     other.success_rate()))
-
-
-def test_line_ending_gate_sees_files_without_an_extension(tmp_root=None):
-    """The gate must judge a file by its bytes, not by its name.
-
-    It used to select text files from an extension list, so files with no extension at all were never looked at,
-    and it printed that the tree's line endings were consistent while two committed files carried carriage
-    returns. That is the failure this whole suite exists to catch, one level up: a check that covers part of its
-    input space and reports total success.
-    """
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
-    import check_syntax
-
-    with tempfile.TemporaryDirectory() as d:
-        # Written with the newline translation switched off. In text mode Python rewrites every newline to the
-        # platform's own, so on Windows this fixture would arrive carrying the very defect the test then asks the
-        # gate not to find, and the suite would fail on a machine where nothing is wrong.
-        with open(os.path.join(d, "module.py"), "w", newline="") as fh:
-            fh.write("x = 1\n")
-        extensionless = os.path.join(d, "NOTICE")
-        with open(extensionless, "wb") as fh:
-            fh.write(b"a line\nanother line\n")
-
-        argv = sys.argv
-        try:
-            sys.argv = ["check_syntax", d]
-            before = check_syntax.main()
-            with open(extensionless, "wb") as fh:
-                fh.write(b"a line\r\nanother line\r\n")
-            after = check_syntax.main()
-            # A binary file with the same byte pattern must not be reported, or the gate becomes noise.
-            with open(os.path.join(d, "blob.bin"), "wb") as fh:
-                fh.write(b"\x00\x01\r\n\x00")
-            with open(extensionless, "wb") as fh:
-                fh.write(b"a line\nanother line\n")
-            with_binary = check_syntax.main()
-        finally:
-            sys.argv = argv
-
-        return check("line ending gate reads bytes, not names",
-                     before == 0 and after == 1 and with_binary == 0,
-                     "clean=%d planted=%d binary ignored=%s" % (before, after, with_binary == 0))
-
-
-def test_import_closure_gate_catches_a_missing_module():
-    """The closure gate must fail on a tree whose entry point imports something that is not there."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
-    import check_import_closure as closure
-
-    with tempfile.TemporaryDirectory() as d:
-        os.makedirs(os.path.join(d, "src"))
-        with open(os.path.join(d, "requirements.txt"), "w") as fh:
-            fh.write("numpy\n")
-        with open(os.path.join(d, "src", "present.py"), "w") as fh:
-            fh.write("import os\n")
-        with open(os.path.join(d, "src", "entry.py"), "w") as fh:
-            fh.write("import os\nimport numpy\nfrom present import thing\n")
-
-        argv = sys.argv
-        try:
-            sys.argv = ["check_import_closure", d]
-            before = closure.main()
-            # The gate has two verdicts a stranger depends on, and both are planted here. A relative import of a
-            # module the repository does not hold is MISSING; a third party import no line of requirements.txt
-            # provides is UNACCOUNTED. Testing only the first leaves the second able to stop working unnoticed.
-            with open(os.path.join(d, "src", "entry.py"), "a") as fh:
-                fh.write("from . import absent_module\n")
-            after_missing = closure.main()
-
-            with open(os.path.join(d, "src", "entry.py"), "w") as fh:
-                fh.write("import os\nimport numpy\nimport undeclared_third_party\n")
-            after_undeclared = closure.main()
-        finally:
-            sys.argv = argv
-
-        return check("closure gate passes clean, fails on either kind of gap",
-                     before == 0 and after_missing == 1 and after_undeclared == 1,
-                     "clean=%d missing=%d undeclared=%d" % (before, after_missing, after_undeclared))
-
-
-def test_import_closure_gate_counts_only_tracked_files():
-    """A module that exists on disk but is not tracked must not satisfy an import.
-
-    This is the gate's whole reason for existing, and until this test was written it was the one case the gate did
-    not cover: the walk read the filesystem, so a module sitting beside the checkout and never committed looked
-    exactly like one a clone would receive. Exercised through repo_modules with an explicit tracked set rather
-    than by building a repository, so the test needs no git and cannot pass for an accidental reason.
-    """
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
-    import check_import_closure as closure
-
-    with tempfile.TemporaryDirectory() as d:
-        os.makedirs(os.path.join(d, "src"))
-        for name in ("committed.py", "untracked.py"):
-            with open(os.path.join(d, "src", name), "w") as fh:
-                fh.write("VALUE = 1\n")
-
-        tracked = {os.path.normpath(os.path.join("src", "committed.py"))}
-        with_git = closure.repo_modules(d, tracked)
-        without_git = closure.repo_modules(d, None)
-
-        return check("closure gate counts tracked files, not files on disk",
-                     "committed" in with_git and "untracked" not in with_git
-                     and "committed" in without_git and "untracked" in without_git,
-                     "tracked=%s filesystem=%s" % (sorted(with_git), sorted(without_git)))
 
 
 def test_evaluation_arguments_are_refused_in_both_directions():
@@ -1007,8 +901,6 @@ def main():
     ok &= test_completeness_gate()
     ok &= test_completeness_gate_ignores_duplicates()
     ok &= test_completeness_gate_refuses_mixed_cycles()
-    ok &= test_import_closure_gate_catches_a_missing_module()
-    ok &= test_import_closure_gate_counts_only_tracked_files()
     ok &= test_evaluation_arguments_are_refused_in_both_directions()
     ok &= test_adapter_arguments_are_refused_where_they_do_nothing()
     ok &= test_a_hub_identifier_is_not_mistaken_for_a_path()
@@ -1016,7 +908,6 @@ def main():
     ok &= test_the_download_helper_refuses_an_output_inside_the_tree()
     ok &= test_resume_that_would_run_nothing_is_refused()
     ok &= test_half_configured_tripwire_is_refused_in_both_directions()
-    ok &= test_line_ending_gate_sees_files_without_an_extension()
     ok &= test_checkpoint_restores_random_state()
     ok &= test_checkpoint_round_trip_on_the_real_device()
     ok &= test_checkpoint_tolerates_missing_random_state()

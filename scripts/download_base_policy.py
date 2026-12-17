@@ -134,8 +134,7 @@ def main():
 
         # Fetching by commit hash caches the files but writes no branch pointer, because the hub only records one
         # when the requested revision is a name. The policy then asks for the backbone by name and with no
-        # revision at all, so on a machine running offline, which is what launch.sh honours once a user sets the
-        # flag for a warm cache, the load fails with an error naming the backbone rather than this helper. It also
+        # revision at all, so on a machine running offline (HF_HUB_OFFLINE set for a warm cache), the load fails with an error naming the backbone rather than this helper. It also
         # fails that way on any machine with no network at all. Resolving the default branch once more
         # costs a metadata call and leaves that pointer behind.
         if brev:

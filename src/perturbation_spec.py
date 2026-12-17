@@ -139,7 +139,7 @@ REGISTRY = {
                 [(2 * CM, 4 * CM), (1 * CM, 2 * CM), (0.0, 1 * CM)])},
         },
     },
-    # Blur, mass, damping, and language: see docs/PERTURBATIONS_BLUR_DYNAMICS_LANGUAGE.md for units and ranges.
+    # Blur, mass, damping, and language.
     "blur": {
         "family": "visual", "stage": "image", "randomness": "episode", "descending": False,
         "params": {

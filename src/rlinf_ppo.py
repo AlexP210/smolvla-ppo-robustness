@@ -20,7 +20,6 @@
 
 This is a second PPO implementation beside `ppo_step.py`, kept separate on purpose: it is the method being
 compared, ported as RLinf runs it, so it must not share code paths that would make the two methods drift together.
-See docs/RLINF_PPO.md.
 """
 
 from __future__ import annotations

@@ -9,7 +9,7 @@ generalises.
 
 Each rule is marked with how far it is automated here:
 
-- **[gate]** runs from `scripts/run_gates.sh` and fails the build.
+- **[gate]** is an automated check that fails when the rule is broken.
 - **[runtime]** is enforced by the code at run time, and prints its evidence into the log.
 - **[manual]** is stated but not automated in this repository, usually because checking it needs a trained
   checkpoint, a second machine, or a judgement call. These are the rules a reader must apply themselves.

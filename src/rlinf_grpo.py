@@ -18,7 +18,7 @@
 """The GRPO pieces of RLinf's LIBERO recipe: group-relative advantages and the group reward filter.
 
 Everything else (sampling, likelihood recompute, clipped surrogate, slot batching, per-episode loss weights, AdamW)
-is shared with the PPO port in rlinf_ppo.py, as RLinf shares it. See docs/RLINF_PPO.md.
+is shared with the PPO port in rlinf_ppo.py, as RLinf shares it.
 """
 
 from __future__ import annotations
